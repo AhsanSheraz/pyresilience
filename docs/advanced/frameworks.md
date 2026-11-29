@@ -55,6 +55,9 @@ app.add_middleware(
 )
 ```
 
+!!! note
+    The middleware does not support `cache=` or `fallback=`. It wraps the whole ASGI call, so a stored or fallback value cannot be sent as a response. A config that sets either one raises `ValueError` when the middleware is created. With `app.add_middleware(...)` that is when the application starts or handles its first request. Use `ResilientDependency` to cache a call or to give it a fallback. Its cache key is the function plus the arguments, so pass them separately, as in `resilience.call(fetch_user, user_id)`. A `lambda`, a `functools.partial` or a method of an object that is built for each request is a new function every time and is never served from the cache.
+
 ### Factory Function
 
 For convenience:
@@ -93,6 +96,40 @@ PYRESILIENCE_CONFIG = {
 }
 ```
 
+How the middleware treats a response:
+
+- A response with status 500 or above counts as a failure. Django turns an exception raised by a view into such a response before the middleware sees it. The circuit breaker records the failure, and a GET, HEAD or OPTIONS request is retried when `max_attempts` is set.
+- When the retries run out, the last 5xx response is returned. A request that is not retried gets its 5xx response as it is.
+- While the circuit is open, the middleware does not call the view. It answers `503` with the JSON body `{"detail":"Service temporarily unavailable"}`.
+- A response below 500 is returned as it is. It is not retried and counts as a success.
+- Any other error, for example a timeout on the last attempt, propagates and Django answers 500.
+
+Every failed attempt counts toward `circuit_failure_threshold`. The circuit can therefore open between the attempts of one request. That request is then answered with 503, not with its last 5xx response.
+
+Which requests are retried:
+
+- Only GET, HEAD and OPTIONS requests are retried.
+- A request with any other method (POST, PUT, PATCH, DELETE and the rest) runs the view once. It is not retried after a 5xx response, a timeout or any other error. A retry would repeat the side effects of the view. The request body is also a stream that the first run has already consumed, so a second run would read an empty body or upload.
+- Everything else applies to every method: `timeout_seconds`, the circuit breaker and the 5xx rule. One circuit breaker serves all methods, so failed POST requests can open the circuit for GET requests, and the reverse.
+
+!!! warning "Retries run the whole view again"
+    Each retry of a GET, HEAD or OPTIONS request calls the view again with the same request object. Set `max_attempts` only when these views are safe to run more than once. Django's error logging and error-reporting hooks, such as the `got_request_exception` signal, fire once per failed attempt.
+
+The middleware works under WSGI and under ASGI. Under ASGI it runs in sync mode: Django calls it in a thread.
+
+!!! warning "ASGI: `timeout_seconds` and async views"
+    With `timeout_seconds` set, the view runs on a thread of the timeout pool, and under ASGI an async view then gets an event loop of its own for that request. An object that belongs to the server's event loop and is shared between requests (a module-level `httpx.AsyncClient`, an `asyncio.Lock`, an async connection pool) fails there, for example with `RuntimeError: ... is bound to a different event loop`, or waits until the timeout. `timeout_seconds` is one setting for all views. To use such objects, remove it from `PYRESILIENCE_CONFIG` and put the timeout on the views themselves:
+
+    ```python
+    from pyresilience import TimeoutConfig, resilient
+
+    @resilient(timeout=TimeoutConfig(seconds=10))
+    async def report_view(request):
+        ...
+    ```
+
+    Retries and the circuit breaker of the middleware are not affected. Sync views are not affected either.
+
 ### Per-View Decorator
 
 Apply resilience to specific views:
@@ -111,11 +148,13 @@ def payment_view(request):
     return JsonResponse(result)
 ```
 
+`resilient_view` has no method rule. It retries every request that reaches the view, whatever its method, so use `retry=` only on views that are safe to run more than once.
+
 ## Flask
 
 ### Extension
 
-Apply resilience to your entire Flask app:
+Run calls through the extension:
 
 ```python
 from flask import Flask
@@ -133,6 +172,8 @@ resilience = Resilience(app, config=ResilienceConfig(
 def get_data():
     return resilience.call(external_api.get_data)
 ```
+
+The extension holds one executor and applies it only to calls made through `resilience.call(...)`. It does not wrap routes by itself: a route that does not use `resilience.call(...)` runs without resilience. To protect a whole route, use `resilient_route` (see below).
 
 ### Factory Pattern
 

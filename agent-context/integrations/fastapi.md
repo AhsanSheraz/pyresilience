@@ -25,6 +25,10 @@
 | `ResilientMiddleware` | one `_AsyncExecutor` per middleware instance | none |
 | `ResilientDependency` | one `_AsyncExecutor` per dependency object | none |
 
+- `ResilientMiddleware.__init__` raises `ValueError("ResilientMiddleware does not support cache=: ...")` (or `fallback=`) when the config sets `cache` or `fallback`, also for a `FallbackConfig` without a handler: the middleware cannot send a stored or fallback value as a response. With Starlette's `add_middleware` the error appears when the middleware stack is built (startup or first request). `ResilientDependency` accepts both.
+- `ResilientDependency.call(func, ...)` passes `getattr(func, "__name__", type(func).__name__)` as the function name, so a `functools.partial` or a callable object works (the event name is then the type name, for example `partial`).
+- One dependency object serves many functions through one executor and one cache. The cache key holds the function (`_make_call_key`, see `domains/executor-pipeline.md`), so `call(charge, 5)` and `call(refund, 5)` keep separate results. A `lambda`, a `partial` or a bound method of an object built per request never hits the cache, and its entry keeps the object alive until LRU eviction.
+
 <!-- /agent-updatable -->
 
 <!-- human-owned -->

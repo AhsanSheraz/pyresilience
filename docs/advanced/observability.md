@@ -17,7 +17,7 @@ class ResilienceEvent:
     error: BaseException = None  # The exception, if any
     detail: str = ""             # Additional context
     context: Optional[dict] = None  # Request-scoped metadata (from resilience_context)
-    duration: Optional[float] = None  # Call duration in seconds (set on SUCCESS events)
+    duration: Optional[float] = None  # Duration of the successful attempt in seconds (set on SUCCESS events)
 ```
 
 ### Event Types
@@ -156,35 +156,38 @@ summary = metrics.summary()
 
 ### Summary Output
 
+`summary()` returns one entry per function:
+
 ```python
 {
-    "total_events": 150,
-    "event_counts": {
-        "success": 120,
-        "retry": 25,
-        "failure": 5,
-    },
-    "success_rate": 0.8,
-    "functions": {
-        "my_function": {
-            "total": 150,
-            "success": 120,
-            "failure": 5,
-        }
+    "my_function": {
+        "events": {"success": 120, "retry": 25, "failure": 5},
+        "total_calls": 125,       # calls that ended in success or failure
+        "success_rate": 0.96,     # success / total_calls
+        "avg_latency_ms": 182.4,
+        "p99_latency_ms": 1231.07,
     }
 }
 ```
 
+`avg_latency_ms` and `p99_latency_ms` appear once the function has at least one latency sample.
+
+Latency is measured for every call that ends with a `SUCCESS` or `FAILURE` event, first-try successes included, from the start of the call to that event (retries and waits included). A call that ends without either event adds no sample: a cache hit, a call rejected by the circuit breaker, rate limiter or bulkhead, a result that `retry_on_result` never accepts, and a failed call answered by a fallback handler (with alternatives or a cooldown, the failed call emits `FAILURE` first and is measured).
+
 ### Per-Function Metrics
 
 ```python
-# Counts for a specific function
+# Event counts for one function
 counts = metrics.get_counts("my_function")
-# {"success": 120, "retry": 25, "failure": 5, ...}
+# {"my_function": {"success": 120, "retry": 25, "failure": 5}}
 
-# Latency percentiles
+# Latency samples in seconds for one function (the last 10,000 are kept)
 latencies = metrics.get_latencies("my_function")
-# {"p50": 0.15, "p95": 0.89, "p99": 1.23, "min": 0.01, "max": 2.1}
+# {"my_function": [0.152, 0.148, 1.231, ...]}
+
+# Without a name, both return every function
+all_counts = metrics.get_counts()
+all_latencies = metrics.get_latencies()
 
 # Reset all metrics
 metrics.reset()

@@ -382,7 +382,7 @@ Cost of one successful decorated call with the 0.5.0 features, from [`benchmarks
 | Timeout: per attempt + overall deadline (sync) | 22.39μs | 20.88μs |
 | Stream idle timeout (async, per item) | 2.51μs | 1.96μs |
 
-The existing hot paths are unchanged: `benchmarks/bench_compare.py` (working tree against 0.4.1, median of 25 alternating rounds) puts every `bench_overhead.py` configuration between -1.6% and +2.9% of 0.4.1, which is run-to-run noise.
+The existing hot paths are unchanged: `benchmarks/bench_compare.py` (working tree against 0.4.1, median of 25 alternating rounds) puts every `bench_overhead.py` configuration between -1.6% and +2.9% of 0.4.1, which is run-to-run noise. The same check for 0.5.1 against 0.5.0 finds no configuration measurably slower: the ones without a sync timeout are 13% to 20% faster, and the two with a sync timeout are within run-to-run noise.
 
 ## Comparison
 

@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import contextvars
 import importlib.util
-import itertools
 import json as _stdlib_json
 import logging
 import threading
@@ -19,10 +18,9 @@ logger = logging.getLogger("pyresilience")
 
 _monotonic = time.monotonic
 
-# Unique call ID for latency tracking — works for both sync and async
-_call_id_counter = itertools.count()
-call_id_var: contextvars.ContextVar[int] = contextvars.ContextVar(
-    "pyresilience_call_id", default=-1
+# Start time of the current call; set by the executors only when a call has listeners
+_call_start: contextvars.ContextVar[Optional[float]] = contextvars.ContextVar(
+    "pyresilience_call_start", default=None
 )
 
 # User-defined context (e.g., request_id, trace_id) for event correlation
@@ -109,7 +107,9 @@ class JsonEventLogger:
 class MetricsCollector:
     """A ResilienceListener that collects metrics in-memory for observability.
 
-    Tracks counts of each event type per function, plus total call latency.
+    Tracks counts of each event type per function, plus call latency. Latency is
+    recorded for calls that end with ``success`` or ``failure``, from the start of
+    the call (retries and waits included).
     Useful for exposing to Prometheus, StatsD, or custom dashboards.
 
     Usage::
@@ -129,24 +129,23 @@ class MetricsCollector:
     def __init__(self) -> None:
         self._lock = threading.Lock()
         self._counts: dict[str, dict[str, int]] = defaultdict(lambda: defaultdict(int))
-        self._call_starts: dict[int, float] = {}
         self._latencies: dict[str, deque[float]] = defaultdict(lambda: deque(maxlen=10000))
 
     def __call__(self, event: ResilienceEvent) -> None:
         func = event.function_name
         evt = event.event_type.value
-        call_key = call_id_var.get()
+        # Latency from the start of the call to its terminal event. No start means
+        # the event did not come from an executor, so no latency is recorded.
+        latency: Optional[float] = None
+        if evt in _TERMINAL_EVENTS:
+            start = _call_start.get()
+            if start is not None:
+                latency = _monotonic() - start
 
         with self._lock:
             self._counts[func][evt] += 1
-
-            # Track latency from first attempt to terminal event
-            # Skip latency tracking if call_id was not set by the executor
-            if call_key != -1:
-                if event.attempt == 1 and evt not in _TERMINAL_EVENTS:
-                    self._call_starts[call_key] = _monotonic()
-                elif evt in _TERMINAL_EVENTS and call_key in self._call_starts:
-                    self._latencies[func].append(_monotonic() - self._call_starts.pop(call_key))
+            if latency is not None:
+                self._latencies[func].append(latency)
 
     def get_counts(self, function_name: Optional[str] = None) -> dict[str, dict[str, int]]:
         """Get event counts, optionally filtered by function name."""
@@ -189,5 +188,4 @@ class MetricsCollector:
         """Reset all collected metrics."""
         with self._lock:
             self._counts.clear()
-            self._call_starts.clear()
             self._latencies.clear()

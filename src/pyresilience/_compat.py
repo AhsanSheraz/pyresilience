@@ -8,8 +8,11 @@ Auto-detects and configures high-performance backends:
 from __future__ import annotations
 
 import importlib.util
+import logging
 import sys
-from typing import Any
+import warnings
+
+_logger = logging.getLogger("pyresilience")
 
 
 def has_uvloop() -> bool:
@@ -27,31 +30,41 @@ def has_orjson() -> bool:
 def install_uvloop() -> bool:
     """Install uvloop as the default event loop policy if available.
 
-    Returns True if uvloop was installed, False otherwise.
-    Uses asyncio.set_event_loop_policy() for Python 3.16+ compatibility.
+    Returns True if uvloop was installed, False otherwise:
+
+    - uvloop is not installed, or the platform is Windows: returns False and
+      logs nothing.
+    - This Python has no ``asyncio.set_event_loop_policy``: returns False and
+      logs a warning on the ``pyresilience`` logger. Run the program on a uvloop
+      loop directly instead, for example ``uvloop.run(main())``.
+    - Installing fails for any other reason: returns False and logs a warning
+      with the error.
+
+    The deprecation warning that newer Python versions emit for the event loop
+    policy API does not reach the caller.
     """
     if not has_uvloop():
         return False
-    try:
-        import asyncio
 
+    import asyncio
+
+    set_policy = getattr(asyncio, "set_event_loop_policy", None)
+    if set_policy is None:
+        _logger.warning(
+            "install_uvloop(): this Python has no asyncio.set_event_loop_policy, so uvloop "
+            "was not installed. Run the program on a uvloop loop directly, for example "
+            "uvloop.run(main())."
+        )
+        return False
+    try:
         import uvloop
 
-        asyncio.set_event_loop_policy(uvloop.EventLoopPolicy())
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", DeprecationWarning)
+            set_policy(uvloop.EventLoopPolicy())
         return True
     except Exception:
+        _logger.warning(
+            "install_uvloop() failed; the default event loop stays in use", exc_info=True
+        )
         return False
-
-
-def get_json_dumps() -> Any:
-    """Get the best available JSON dumps function.
-
-    Returns orjson.dumps if available, falls back to json.dumps.
-    """
-    if has_orjson():
-        import orjson
-
-        return orjson.dumps
-    import json
-
-    return json.dumps

@@ -2,10 +2,18 @@
 
 from __future__ import annotations
 
-import json
+import asyncio
+import logging
+import sys
+import types
+import warnings
+from typing import TYPE_CHECKING
 from unittest import mock
 
-from pyresilience._compat import get_json_dumps, has_orjson, has_uvloop, install_uvloop
+from pyresilience._compat import has_orjson, has_uvloop, install_uvloop
+
+if TYPE_CHECKING:
+    import pytest
 
 
 class TestCompat:
@@ -17,25 +25,6 @@ class TestCompat:
         result = has_orjson()
         assert isinstance(result, bool)
 
-    def test_get_json_dumps_callable(self) -> None:
-        dumps = get_json_dumps()
-        assert callable(dumps)
-
-    def test_install_uvloop_returns_bool(self) -> None:
-        result = install_uvloop()
-        assert isinstance(result, bool)
-
-    def test_get_json_dumps_produces_json(self) -> None:
-        dumps = get_json_dumps()
-        data = {"key": "value", "num": 42}
-        result = dumps(data)
-        if isinstance(result, bytes):
-            parsed = json.loads(result.decode("utf-8"))
-        else:
-            parsed = json.loads(result)
-        assert parsed["key"] == "value"
-        assert parsed["num"] == 42
-
     def test_has_uvloop_false_on_windows(self) -> None:
         with mock.patch("pyresilience._compat.sys") as mock_sys:
             mock_sys.platform = "win32"
@@ -46,40 +35,85 @@ class TestCompat:
             # On windows it should be False
             assert isinstance(result, bool)
 
-    def test_install_uvloop_false_when_unavailable(self) -> None:
-        with mock.patch("pyresilience._compat.has_uvloop", return_value=False):
-            from pyresilience._compat import install_uvloop
 
+class _FakeUvloopPolicy:
+    """Fake uvloop.EventLoopPolicy that also warns when it is created."""
+
+    def __init__(self) -> None:
+        warnings.warn("event loop policies are deprecated", DeprecationWarning, stacklevel=2)
+
+
+class TestInstallUvloop:
+    """install_uvloop() with a fake uvloop, so it runs the same on every platform."""
+
+    def test_installs_the_policy_without_a_deprecation_warning(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        installed: list[object] = []
+
+        def set_event_loop_policy(policy: object) -> None:
+            warnings.warn("set_event_loop_policy is deprecated", DeprecationWarning, stacklevel=2)
+            installed.append(policy)
+
+        fake_uvloop = types.ModuleType("uvloop")
+        fake_uvloop.EventLoopPolicy = _FakeUvloopPolicy  # type: ignore[attr-defined]
+        monkeypatch.setattr("pyresilience._compat.has_uvloop", lambda: True)
+        monkeypatch.setitem(sys.modules, "uvloop", fake_uvloop)
+        monkeypatch.setattr(asyncio, "set_event_loop_policy", set_event_loop_policy, raising=False)
+
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            assert install_uvloop() is True
+
+        assert caught == []
+        assert len(installed) == 1
+        assert isinstance(installed[0], _FakeUvloopPolicy)
+
+    def test_python_without_the_policy_api_logs_a_warning(
+        self, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        monkeypatch.setattr("pyresilience._compat.has_uvloop", lambda: True)
+        monkeypatch.delattr(asyncio, "set_event_loop_policy", raising=False)
+
+        with caplog.at_level(logging.WARNING, logger="pyresilience"):
             assert install_uvloop() is False
 
-    def test_install_uvloop_handles_exception(self) -> None:
-        patch_uvloop = mock.patch("pyresilience._compat.has_uvloop", return_value=True)
-        patch_modules = mock.patch.dict("sys.modules", {"uvloop": None})
-        with patch_uvloop, patch_modules:
-            result = install_uvloop()
-            assert isinstance(result, bool)
+        assert len(caplog.records) == 1
+        record = caplog.records[0]
+        assert (record.name, record.levelno) == ("pyresilience", logging.WARNING)
+        assert "uvloop.run" in record.getMessage()
 
-    def test_get_json_dumps_falls_back_to_stdlib(self) -> None:
-        with mock.patch("pyresilience._compat.has_orjson", return_value=False):
-            dumps = get_json_dumps()
-            result = dumps({"test": 1})
-            assert isinstance(result, str)
-            assert json.loads(result) == {"test": 1}
+    def test_install_uvloop_handles_exception(
+        self, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        monkeypatch.setattr("pyresilience._compat.has_uvloop", lambda: True)
+        # The policy API is present here, so the failure is the uvloop import
+        monkeypatch.setattr(asyncio, "set_event_loop_policy", lambda policy: None, raising=False)
+        monkeypatch.setitem(sys.modules, "uvloop", None)
 
-    def test_get_json_dumps_uses_orjson_when_available(self) -> None:
-        mock_orjson = mock.MagicMock()
-        mock_orjson.dumps.return_value = b'{"test":1}'
-        patch_orjson = mock.patch("pyresilience._compat.has_orjson", return_value=True)
-        patch_modules = mock.patch.dict("sys.modules", {"orjson": mock_orjson})
-        with patch_orjson, patch_modules:
-            dumps = get_json_dumps()
-            dumps({"test": 1})
-            mock_orjson.dumps.assert_called_once()
+        with caplog.at_level(logging.WARNING, logger="pyresilience"):
+            assert install_uvloop() is False
+
+        assert len(caplog.records) == 1
+        record = caplog.records[0]
+        assert (record.name, record.levelno) == ("pyresilience", logging.WARNING)
+        assert "install_uvloop() failed" in record.getMessage()
+        assert record.exc_info is not None
+
+    def test_install_uvloop_false_when_unavailable(
+        self, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        monkeypatch.setattr("pyresilience._compat.has_uvloop", lambda: False)
+
+        with caplog.at_level(logging.DEBUG, logger="pyresilience"):
+            assert install_uvloop() is False
+
+        assert caplog.records == []
 
 
 class TestDeprecatedApiFixes:
     def test_executor_uses_inspect_iscoroutinefunction(self) -> None:
-        """Async handler detection uses inspect.iscoroutinefunction, not the asyncio one."""
+        """Async handler detection uses inspect.isawaitable, not asyncio.iscoroutinefunction."""
         import pathlib
 
         package = pathlib.Path(__file__).parent.parent / "src" / "pyresilience"
@@ -89,8 +123,8 @@ class TestDeprecatedApiFixes:
 
         # Should import inspect
         assert "import inspect" in fallback_source
-        # Should use inspect.iscoroutinefunction
-        assert "inspect.iscoroutinefunction" in fallback_source
+        # Should use inspect.isawaitable
+        assert "inspect.isawaitable" in fallback_source
         # Should NOT use asyncio.iscoroutinefunction
         assert "asyncio.iscoroutinefunction" not in fallback_source
         assert "asyncio.iscoroutinefunction" not in executor_source

@@ -108,7 +108,15 @@ class TimeoutConfig:
 
     Args:
         seconds: Maximum time in seconds before a call is aborted.
-        pool_size: Thread pool size for sync timeouts. Defaults to 4.
+        pool_size: Most sync calls that can run at once under this timeout.
+            Defaults to 64. A sync function with a timeout has its own thread pool;
+            functions that share an executor (one registry name, one Flask
+            ``Resilience`` extension, the views behind the Django middleware) share
+            one pool and this limit. Threads start when needed and are reused. When
+            more calls than this run at once, the extra calls wait for a free thread,
+            and the wait counts against the timeout: a call that gets no thread in
+            time raises ``ResilienceTimeoutError`` and never runs. A call that cannot
+            be interrupted keeps its thread until it returns.
         per_attempt: If True (default), ``seconds`` applies to each retry attempt
             individually. If False, ``seconds`` is one deadline for the whole call,
             retries and retry waits included.
@@ -123,7 +131,7 @@ class TimeoutConfig:
     """
 
     seconds: float = 30.0
-    pool_size: int = 4
+    pool_size: int = 64
     per_attempt: bool = True
     total_seconds: Optional[float] = None
     stream_idle_seconds: Optional[float] = None
@@ -199,7 +207,8 @@ class FallbackConfig:
 
     Args:
         handler: A callable that receives the exception and returns a fallback value,
-                 or a static value to return on failure.
+                 or a static value to return on failure. For an async function, an
+                 awaitable returned by the handler is awaited.
         fallback_on: Exception types that trigger the fallback.
         alternatives: Callables tried in order with the original arguments when the
             call fails, for example the same request against another provider or

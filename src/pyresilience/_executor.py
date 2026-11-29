@@ -5,15 +5,15 @@ Performance-critical module. Key optimizations:
 - Inline isinstance() calls instead of helper function dispatch
 - Guard event emission with bool check to skip _emit overhead
 - Cache frequently-accessed attributes as locals in hot loops
-- Use shared thread pool by default, custom pool only when configured
+- One thread pool per sync executor with a timeout; threads start on demand
 """
 
 from __future__ import annotations
 
 import asyncio
 import atexit
+import contextvars
 import ctypes
-import os
 import random
 import threading
 import time
@@ -24,7 +24,14 @@ from functools import partial
 from typing import TYPE_CHECKING, Any, Callable, Optional, Type, Union
 
 from pyresilience._bulkhead import AsyncBulkhead, Bulkhead
-from pyresilience._cache import _SENTINEL, AsyncResultCache, ResultCache
+from pyresilience._cache import (
+    _SENTINEL,
+    AsyncResultCache,
+    ResultCache,
+    _computing,
+    _make_cache_key,
+    _make_call_key,
+)
 from pyresilience._events import _emit
 from pyresilience._exceptions import (
     BulkheadFullError,
@@ -37,7 +44,7 @@ from pyresilience._fallback import (
     _fallback_match,
     _FallbackRouter,
 )
-from pyresilience._logging import _call_id_counter, call_id_var
+from pyresilience._logging import _call_start
 from pyresilience._parts import _build_parts, _Parts
 from pyresilience._rate_limiter import AsyncRateLimiter, RateLimiter, RateLimitExceededError
 from pyresilience._stream import _wrap_stream
@@ -54,18 +61,19 @@ if TYPE_CHECKING:
     from pyresilience._circuit_breaker import CircuitBreaker
     from pyresilience._retry_budget import RetryBudget
 
-# Shared thread pool for sync timeouts — sized like Python 3.13's default
-_default_timeout_pool = ThreadPoolExecutor(max_workers=min(32, (os.cpu_count() or 1) + 4))
-
-# Track custom pools for cleanup at exit
-_custom_pools: list[weakref.ref[ThreadPoolExecutor]] = []
+# Timeout pools of the live sync executors, for cleanup at shutdown and at exit
+_custom_pools: weakref.WeakSet[ThreadPoolExecutor] = weakref.WeakSet()
 
 # In-flight call tracking for graceful shutdown (lazy activation)
 # Tracking is zero-cost until enable_in_flight_tracking() or shutdown() is called.
-_in_flight = threading.Event()
-_in_flight.set()  # Initially "no calls in flight" (set = ready)
 _in_flight_count = 0
-_in_flight_lock = threading.Lock()
+# Times the count came back to 0: by it shutdown() sees a gap between two calls
+_in_flight_idle = 0
+# Re-entrant, and the only lock of the tracking code: the garbage collector can finalize an
+# abandoned async call at any point, and its cleanup calls _track_call_end() on a thread
+# that is inside this lock. For the same reason shutdown() polls the count: it must not
+# wait on a threading.Event, whose internal lock is not re-entrant.
+_in_flight_lock = threading.RLock()
 _shutting_down = False
 _tracking_enabled = False
 
@@ -83,19 +91,18 @@ def _track_call_start() -> None:
     global _in_flight_count
     with _in_flight_lock:
         _in_flight_count += 1
-        _in_flight.clear()
 
 
 def _track_call_end() -> None:
     """Decrement in-flight call counter. No-op unless tracking is enabled."""
     if not _tracking_enabled:
         return
-    global _in_flight_count
+    global _in_flight_count, _in_flight_idle
     with _in_flight_lock:
         _in_flight_count -= 1
         if _in_flight_count <= 0:
             _in_flight_count = 0
-            _in_flight.set()
+            _in_flight_idle += 1
 
 
 def get_in_flight_count() -> int:
@@ -106,6 +113,10 @@ def get_in_flight_count() -> int:
 
 def shutdown(wait: bool = True, timeout: float = 30.0) -> bool:
     """Gracefully shut down pyresilience, draining in-flight calls.
+
+    Also closes the timeout thread pool of every sync function that has a timeout:
+    such a function raises ``RuntimeError`` when it is called after ``shutdown()``.
+    Async functions and sync functions without a timeout keep working.
 
     Args:
         wait: If True, block until all in-flight calls complete or timeout expires.
@@ -120,7 +131,17 @@ def shutdown(wait: bool = True, timeout: float = 30.0) -> bool:
 
     drained = True
     if wait:
-        drained = _in_flight.wait(timeout=timeout)
+        # As the event wait of earlier releases did: timeout=None waits without a limit,
+        # and a count that came back to 0 since the wait began means drained, also when
+        # the next call has started already
+        deadline = None if timeout is None else time.monotonic() + timeout
+        idle = _in_flight_idle
+        while get_in_flight_count() > 0 and _in_flight_idle == idle:
+            # "not <", so that a NaN timeout gives up at once
+            if deadline is not None and not time.monotonic() < deadline:
+                drained = False
+                break
+            time.sleep(0.01)
 
     # Shut down thread pools
     _shutdown_pools()
@@ -128,14 +149,12 @@ def shutdown(wait: bool = True, timeout: float = 30.0) -> bool:
 
 
 def _register_custom_pool(pool: ThreadPoolExecutor) -> None:
-    _custom_pools.append(weakref.ref(pool))
+    _custom_pools.add(pool)
 
 
 def _shutdown_pools() -> None:
-    for ref in _custom_pools:
-        pool = ref()
-        if pool is not None:
-            pool.shutdown(wait=False)
+    for pool in list(_custom_pools):
+        pool.shutdown(wait=False)
     _custom_pools.clear()
 
 
@@ -143,6 +162,7 @@ atexit.register(_shutdown_pools)
 
 # Cache random.random locally to avoid attribute lookup in hot path
 _random = random.random
+_monotonic = time.monotonic
 
 # Best-effort thread cancellation support (CPython only)
 _HAS_ASYNC_EXC = hasattr(ctypes, "pythonapi")
@@ -176,7 +196,11 @@ def _compute_delay(retry_cfg: RetryConfig, attempt: int) -> float:
     When jitter is enabled, the delay is randomized but never falls below 10%
     of the base (pre-jitter) delay. This prevents zero-delay retry storms.
     """
-    delay = retry_cfg.delay * (retry_cfg.backoff_factor ** (attempt - 1))
+    try:
+        delay = retry_cfg.delay * (retry_cfg.backoff_factor ** (attempt - 1))
+    except OverflowError:
+        # Too large to represent: the cap applies (a zero base delay stays zero)
+        delay = retry_cfg.max_delay if retry_cfg.delay > 0 else 0.0
     if delay > retry_cfg.max_delay:
         delay = retry_cfg.max_delay
     if retry_cfg.jitter:
@@ -214,6 +238,7 @@ class _SyncExecutor:
         "_retry_on",
         "_retry_on_result",
         "_router",
+        "_single_function",
         "_slow_call_duration",
         "_stream_idle",
         "_timeout_per_attempt",
@@ -228,9 +253,14 @@ class _SyncExecutor:
         config: ResilienceConfig,
         shared: Optional[_Parts] = None,
         state_key: str = "",
+        single_function: bool = False,
     ) -> None:
         self._listeners = list(config.listeners)
         self._has_listeners = bool(self._listeners)
+        # True for the executor of one decorated function: its cache key is the
+        # arguments alone. An executor that serves several functions (a registry
+        # name, an adapter) puts the function into the key as well.
+        self._single_function = single_function
 
         # Pre-cache tuples for isinstance checks (avoids per-call list→tuple conversion)
         self._retry_on: tuple[Type[BaseException], ...] = (
@@ -270,19 +300,20 @@ class _SyncExecutor:
         self._slow_call_duration = (
             config.circuit_breaker.slow_call_duration if config.circuit_breaker else 0.0
         )
-        # Fast path: skip retry loop when no retry, no timeout, no slow call tracking
+        # Fast path: skip retry loop when no retry, no timeout, no slow call tracking, no cache
         self._fast_path = (
-            config.retry is None and config.timeout is None and self._slow_call_duration == 0.0
+            config.retry is None
+            and config.timeout is None
+            and self._slow_call_duration == 0.0
+            and config.cache is None
         )
 
-        # Share global pool unless custom pool_size is configured
-        _default_pool_size = min(32, (os.cpu_count() or 1) + 4)
-        if config.timeout and config.timeout.pool_size != _default_pool_size:
+        # One pool per executor with a timeout; pool_size caps its concurrent timed
+        # calls. Without a timeout the slot stays unset: only the timeout path reads it.
+        if config.timeout is not None:
             pool = ThreadPoolExecutor(max_workers=config.timeout.pool_size)
             self._timeout_pool: ThreadPoolExecutor = pool
             _register_custom_pool(pool)
-        else:
-            self._timeout_pool = _default_timeout_pool
 
         # Stateful parts: built for this executor, or shared under a registry name
         parts = shared if shared is not None else _build_parts(config, state_key)
@@ -312,17 +343,19 @@ class _SyncExecutor:
             self._entry = self._execute_stream
 
     def execute(self, func: Callable[..., Any], func_name: str, *args: Any, **kwargs: Any) -> Any:
-        # Set unique call ID for MetricsCollector latency tracking
-        call_id_var.set(next(_call_id_counter))
         _tracking = _tracking_enabled
         if _tracking:
             _track_call_start()
+        # Call start for listeners that measure latency; no work without listeners
+        token = _call_start.set(_monotonic()) if self._has_listeners else None
 
         try:
             return self._entry(func, func_name, *args, **kwargs)
         finally:
             if _tracking:
                 _track_call_end()
+            if token is not None:
+                _call_start.reset(token)
 
     def _execute_stream(
         self, func: Callable[..., Any], func_name: str, *args: Any, **kwargs: Any
@@ -341,7 +374,11 @@ class _SyncExecutor:
         report_miss: Optional[Callable[[], None]] = None
         if cache is not None and router.primary_cooling():
             # The cache comes first in the pipeline, also while the primary is skipped
-            result = cache.get(ResultCache.make_key(*args, **kwargs))
+            result = cache.get(
+                _make_cache_key(*args, **kwargs)
+                if self._single_function
+                else _make_call_key(func, args, kwargs)
+            )
             if self._has_listeners:
                 if result is not _SENTINEL:
                     _emit(self._listeners, EventType.CACHE_HIT, func_name)
@@ -413,29 +450,40 @@ class _SyncExecutor:
 
         # Cache check — fast path for repeated calls
         cache_key: Any = None
-        cache_key_lock: Optional[threading.Lock] = None
-        if cache is not None:
-            cache_key = ResultCache.make_key(*args, **kwargs)
-            cached = cache.get(cache_key)
-            if cached is not _SENTINEL:
-                if has_listeners:
-                    _emit(listeners, EventType.CACHE_HIT, func_name)
-                return cached
-            if has_listeners:
-                _emit(listeners, EventType.CACHE_MISS, func_name)
-            # Stampede prevention: per-key lock ensures only one thread computes
-            cache_key_lock = cache.get_key_lock(cache_key)
-            cache_key_lock.acquire()
-            # Double-check: another thread may have cached the value while we waited
-            cached = cache.get(cache_key)
-            if cached is not _SENTINEL:
-                cache_key_lock.release()
-                cache_key_lock = None
-                if has_listeners:
-                    _emit(listeners, EventType.CACHE_HIT, func_name)
-                return cached
-
+        cache_key_lock: Optional[threading.RLock] = None
+        computing_token: Optional[contextvars.Token[frozenset[Any]]] = None
+        # One try/finally from before the key lock is taken: every way out, a thread
+        # interrupt that surfaces right after acquire() included, gives the lock back
         try:
+            if cache is not None:
+                cache_key = (
+                    _make_cache_key(*args, **kwargs)
+                    if self._single_function
+                    else _make_call_key(func, args, kwargs)
+                )
+                cached = cache.get(cache_key)
+                if cached is not _SENTINEL:
+                    if has_listeners:
+                        _emit(listeners, EventType.CACHE_HIT, func_name)
+                    return cached
+                if has_listeners:
+                    _emit(listeners, EventType.CACHE_MISS, func_name)
+                computing = _computing.get()
+                computing_key = (cache, cache_key)
+                # A call chain that already computes this key holds its lock: a call
+                # of the function to itself runs straight through instead of waiting
+                if computing_key not in computing:
+                    # Stampede prevention: per-key lock ensures only one thread computes
+                    cache_key_lock = cache.get_key_lock(cache_key)
+                    cache_key_lock.acquire()
+                    # Double-check: another thread may have cached the value while we waited
+                    cached = cache.get(cache_key)
+                    if cached is not _SENTINEL:
+                        if has_listeners:
+                            _emit(listeners, EventType.CACHE_HIT, func_name)
+                        return cached
+                    computing_token = _computing.set(computing | {computing_key})
+
             # Circuit breaker — reject immediately when open
             circuit_breaker = self._circuit_breaker
             if circuit_breaker is not None and not circuit_breaker.allow_request():
@@ -481,8 +529,8 @@ class _SyncExecutor:
                     return _apply_fallback(fallback_cfg, BulkheadFullError("Bulkhead full"))
                 raise BulkheadFullError("Bulkhead full")
 
-            # Track whether we currently hold the bulkhead slot
-            bulkhead_held = [bulkhead is not None]
+            # [0]: holds the bulkhead slot; [1]: the call returned a real success
+            state = [bulkhead is not None, False]
 
             try:
                 # Fast path: no retry, no timeout — direct call
@@ -498,19 +546,21 @@ class _SyncExecutor:
                         has_listeners,
                         circuit_breaker,
                         bulkhead,
-                        bulkhead_held,
+                        state,
                         *args,
                         **kwargs,
                     )
-                if cache is not None and cache_key is not None:
+                if state[1] and cache is not None:
                     cache.put(cache_key, result)
                 return result
             finally:
-                if bulkhead_held[0]:
+                if state[0]:
                     bulkhead.release()  # type: ignore[union-attr]
         finally:
             if cache_key_lock is not None:
-                cache_key_lock.release()
+                if computing_token is not None:
+                    _computing.reset(computing_token)
+                cache.release_key_lock(cache_key, cache_key_lock)  # type: ignore[union-attr]
 
     def _execute_direct(
         self,
@@ -589,7 +639,7 @@ class _SyncExecutor:
         has_listeners: bool,
         circuit_breaker: Optional[CircuitBreaker],
         bulkhead: Optional[Bulkhead],
-        bulkhead_held: list[bool],
+        state: list[bool],
         *args: Any,
         **kwargs: Any,
     ) -> Any:
@@ -606,6 +656,8 @@ class _SyncExecutor:
         retry_on_result = self._retry_on_result
         slow_call_duration = self._slow_call_duration
         track_duration = circuit_breaker is not None and slow_call_duration > 0
+        # Attempts are timed for the slow-call check or for listeners (SUCCESS.duration)
+        measure = track_duration or has_listeners
         last_exc: Optional[Exception] = None
         call_start: float = 0.0
         # Overall deadline shared by all attempts and retry waits (0.0 = none)
@@ -616,6 +668,7 @@ class _SyncExecutor:
             if self._timeout_total > 0:
                 deadline = time.monotonic() + self._timeout_total
 
+        # every attempt returns, raises or continues; the last one cannot continue
         for attempt in range(1, max_attempts + 1):
             if attempt > 1:
                 # Re-check circuit breaker before retry attempts
@@ -634,8 +687,8 @@ class _SyncExecutor:
                     return self._on_total_timeout(func_name, listeners, last_exc)
 
             try:
-                if track_duration:
-                    call_start = time.monotonic()
+                if measure:
+                    call_start = _monotonic()
 
                 if has_timeout:
                     attempt_timeout = timeout_seconds
@@ -650,7 +703,7 @@ class _SyncExecutor:
                 else:
                     result = func(*args, **kwargs)
 
-                duration = (time.monotonic() - call_start) if track_duration else 0.0
+                duration = (_monotonic() - call_start) if measure else 0.0
 
                 # Check retry_on_result predicate
                 if retry_on_result is not None and retry_on_result(result):
@@ -690,14 +743,14 @@ class _SyncExecutor:
                             )
                         if delay > 0:
                             # Release bulkhead during retry sleep
-                            if bulkhead is not None and bulkhead_held[0]:
+                            if bulkhead is not None and state[0]:
                                 bulkhead.release()
-                                bulkhead_held[0] = False
+                                state[0] = False
                             time.sleep(delay)
-                            if bulkhead is not None and not bulkhead_held[0]:
+                            if bulkhead is not None and not state[0]:
                                 if not bulkhead.acquire():
                                     raise BulkheadFullError("Bulkhead full")
-                                bulkhead_held[0] = True
+                                state[0] = True
                         continue
                     # Last attempt: predicate matched but no retries left
                     if has_listeners:
@@ -734,11 +787,12 @@ class _SyncExecutor:
                         attempt=attempt,
                         duration=duration,
                     )
+                state[1] = True
                 return result
 
             except Exception as exc:
                 last_exc = exc
-                duration = (time.monotonic() - call_start) if track_duration else 0.0
+                duration = (_monotonic() - call_start) if measure else 0.0
 
                 # Circuit breaker tracking — ignored exceptions must never record failure
                 if (
@@ -792,14 +846,14 @@ class _SyncExecutor:
                             detail=f"retrying in {delay:.2f}s",
                         )
                     # Release bulkhead during retry sleep
-                    if bulkhead is not None and bulkhead_held[0]:
+                    if bulkhead is not None and state[0]:
                         bulkhead.release()
-                        bulkhead_held[0] = False
+                        state[0] = False
                     time.sleep(delay)
-                    if bulkhead is not None and not bulkhead_held[0]:
+                    if bulkhead is not None and not state[0]:
                         if not bulkhead.acquire():
                             raise BulkheadFullError("Bulkhead full") from exc
-                        bulkhead_held[0] = True
+                        state[0] = True
                     continue
 
                 # Retries exhausted
@@ -822,18 +876,7 @@ class _SyncExecutor:
                     _emit(listeners, EventType.FAILURE, func_name, error=exc)
                 raise
 
-        # Retries exhausted via retry_on_result (no exception to re-raise)
-        # Note: currently unreachable — last attempt always returns via success path
-        if retry_cfg is not None and has_listeners:  # pragma: no cover
-            _emit(
-                listeners,
-                EventType.RETRY_EXHAUSTED,
-                func_name,
-                attempt=max_attempts,
-            )
-        if last_exc:  # pragma: no cover
-            raise last_exc
-        raise RuntimeError("Unexpected state in retry loop")  # pragma: no cover
+        raise RuntimeError("Unexpected state in retry loop")
 
     def _execute_with_timeout(
         self,
@@ -844,13 +887,23 @@ class _SyncExecutor:
         *args: Any,
         **kwargs: Any,
     ) -> Any:
-        thread_id_holder: list[int] = []
+        running: list[int] = []  # the worker's thread id while the call runs
+        guard = threading.Lock()
 
         def _wrapper() -> Any:
-            thread_id_holder.append(threading.get_ident())
-            return func(*args, **kwargs)
+            running.append(threading.get_ident())
+            try:
+                return func(*args, **kwargs)
+            finally:
+                # An interrupt is only sent while `running` is set, under this lock.
+                # One sent just before still surfaces in here: taking the lock and
+                # clearing the list run bytecode. It never reaches the pool's loop.
+                with guard:
+                    running.clear()
 
-        future = self._timeout_pool.submit(_wrapper)
+        # The call runs in a copy of the caller's context, so context variables set
+        # by the caller are visible to it (values set inside do not flow back)
+        future = self._timeout_pool.submit(contextvars.copy_context().run, _wrapper)
         try:
             return future.result(timeout=timeout_seconds)
         except (TimeoutError, FuturesTimeoutError) as exc:
@@ -858,8 +911,10 @@ class _SyncExecutor:
             # Best-effort: try to interrupt the running thread (CPython only).
             # This raises ResilienceTimeoutError at the next Python bytecode
             # boundary. Will NOT interrupt blocking C extensions.
-            if thread_id_holder:
-                _interrupt_thread(thread_id_holder[0])
+            with guard:
+                if running:
+                    # only while the call still runs, never the idle worker
+                    _interrupt_thread(running[0])
             if self._has_listeners:
                 _emit(
                     listeners,
@@ -901,6 +956,7 @@ class _AsyncExecutor:
         "_retry_on",
         "_retry_on_result",
         "_router",
+        "_single_function",
         "_slow_call_duration",
         "_stream_idle",
         "_timeout_per_attempt",
@@ -914,9 +970,14 @@ class _AsyncExecutor:
         config: ResilienceConfig,
         shared: Optional[_Parts] = None,
         state_key: str = "",
+        single_function: bool = False,
     ) -> None:
         self._listeners = list(config.listeners)
         self._has_listeners = bool(self._listeners)
+        # True for the executor of one decorated function: its cache key is the
+        # arguments alone. An executor that serves several functions (a registry
+        # name, an adapter) puts the function into the key as well.
+        self._single_function = single_function
 
         # Pre-cache tuples for isinstance checks
         self._retry_on: tuple[Type[BaseException], ...] = (
@@ -957,7 +1018,10 @@ class _AsyncExecutor:
             config.circuit_breaker.slow_call_duration if config.circuit_breaker else 0.0
         )
         self._fast_path = (
-            config.retry is None and config.timeout is None and self._slow_call_duration == 0.0
+            config.retry is None
+            and config.timeout is None
+            and self._slow_call_duration == 0.0
+            and config.cache is None
         )
 
         # Stateful parts: built for this executor, or shared under a registry name
@@ -1002,17 +1066,24 @@ class _AsyncExecutor:
     async def execute(
         self, func: Callable[..., Any], func_name: str, *args: Any, **kwargs: Any
     ) -> Any:
-        # Set unique call ID for MetricsCollector latency tracking
-        call_id_var.set(next(_call_id_counter))
         _tracking = _tracking_enabled
         if _tracking:
             _track_call_start()
+        # Call start for listeners that measure latency; no work without listeners
+        token = _call_start.set(_monotonic()) if self._has_listeners else None
 
         try:
             return await self._entry(func, func_name, *args, **kwargs)
         finally:
             if _tracking:
                 _track_call_end()
+            if token is not None:
+                try:  # noqa: SIM105 (no context manager on the call path)
+                    _call_start.reset(token)
+                except ValueError:
+                    # An abandoned call closed from another context (a pending task
+                    # destroyed at exit): this context never held the value
+                    pass
 
     async def _execute_stream(
         self, func: Callable[..., Any], func_name: str, *args: Any, **kwargs: Any
@@ -1031,7 +1102,11 @@ class _AsyncExecutor:
         report_miss: Optional[Callable[[], None]] = None
         if cache is not None and router.primary_cooling():
             # The cache comes first in the pipeline, also while the primary is skipped
-            result = cache.get(AsyncResultCache.make_key(*args, **kwargs))
+            result = cache.get(
+                _make_cache_key(*args, **kwargs)
+                if self._single_function
+                else _make_call_key(func, args, kwargs)
+            )
             if self._has_listeners:
                 if result is not _SENTINEL:
                     _emit(self._listeners, EventType.CACHE_HIT, func_name)
@@ -1104,28 +1179,41 @@ class _AsyncExecutor:
         # Cache check
         cache_key: Any = None
         cache_key_lock: Optional[asyncio.Lock] = None
-        if cache is not None:
-            cache_key = AsyncResultCache.make_key(*args, **kwargs)
-            cached = cache.get(cache_key)
-            if cached is not _SENTINEL:
-                if has_listeners:
-                    _emit(listeners, EventType.CACHE_HIT, func_name)
-                return cached
-            if has_listeners:
-                _emit(listeners, EventType.CACHE_MISS, func_name)
-            # Stampede prevention: per-key lock ensures only one coroutine computes
-            cache_key_lock = cache.get_async_key_lock(cache_key)
-            await cache_key_lock.acquire()
-            # Double-check: another coroutine may have cached the value while we waited
-            cached = cache.get(cache_key)
-            if cached is not _SENTINEL:
-                cache_key_lock.release()
-                cache_key_lock = None
-                if has_listeners:
-                    _emit(listeners, EventType.CACHE_HIT, func_name)
-                return cached
-
+        # Cancellation is cooperative: a waiter that is cancelled never got the lock
+        lock_held = False
+        computing_token: Optional[contextvars.Token[frozenset[Any]]] = None
+        # One try/finally from before the key lock is taken: every way out gives it back
         try:
+            if cache is not None:
+                cache_key = (
+                    _make_cache_key(*args, **kwargs)
+                    if self._single_function
+                    else _make_call_key(func, args, kwargs)
+                )
+                cached = cache.get(cache_key)
+                if cached is not _SENTINEL:
+                    if has_listeners:
+                        _emit(listeners, EventType.CACHE_HIT, func_name)
+                    return cached
+                if has_listeners:
+                    _emit(listeners, EventType.CACHE_MISS, func_name)
+                computing = _computing.get()
+                computing_key = (cache, cache_key)
+                # A call chain that already computes this key holds its lock: a call
+                # of the function to itself (child tasks included) runs straight through
+                if computing_key not in computing:
+                    # Stampede prevention: per-key lock ensures only one coroutine computes
+                    cache_key_lock = cache.get_async_key_lock(cache_key)
+                    await cache_key_lock.acquire()
+                    lock_held = True
+                    # Double-check: another coroutine may have cached the value while we waited
+                    cached = cache.get(cache_key)
+                    if cached is not _SENTINEL:
+                        if has_listeners:
+                            _emit(listeners, EventType.CACHE_HIT, func_name)
+                        return cached
+                    computing_token = _computing.set(computing | {computing_key})
+
             # Circuit breaker
             circuit_breaker = self._circuit_breaker
             if circuit_breaker is not None and not circuit_breaker.allow_request():
@@ -1173,8 +1261,8 @@ class _AsyncExecutor:
                     )
                 raise BulkheadFullError("Bulkhead full")
 
-            # Track whether we currently hold the bulkhead slot
-            bulkhead_held = [bulkhead is not None]
+            # [0]: holds the bulkhead slot; [1]: the call returned a real success
+            state = [bulkhead is not None, False]
 
             try:
                 if self._fast_path:
@@ -1189,19 +1277,27 @@ class _AsyncExecutor:
                         has_listeners,
                         circuit_breaker,
                         bulkhead,
-                        bulkhead_held,
+                        state,
                         *args,
                         **kwargs,
                     )
-                if cache is not None and cache_key is not None:
+                if state[1] and cache is not None:
                     cache.put(cache_key, result)
                 return result
             finally:
-                if bulkhead_held[0]:
+                if state[0]:
                     bulkhead.release()  # type: ignore[union-attr]
         finally:
             if cache_key_lock is not None:
-                cache_key_lock.release()
+                if computing_token is not None:
+                    try:  # noqa: SIM105 (no context manager on the call path)
+                        _computing.reset(computing_token)
+                    except ValueError:
+                        # An abandoned call closed from another context
+                        pass
+                cache.release_async_key_lock(  # type: ignore[union-attr]
+                    cache_key, cache_key_lock, lock_held
+                )
 
     async def _execute_direct(
         self,
@@ -1280,7 +1376,7 @@ class _AsyncExecutor:
         has_listeners: bool,
         circuit_breaker: Optional[CircuitBreaker],
         bulkhead: Optional[AsyncBulkhead],
-        bulkhead_held: list[bool],
+        state: list[bool],
         *args: Any,
         **kwargs: Any,
     ) -> Any:
@@ -1297,6 +1393,8 @@ class _AsyncExecutor:
         retry_on_result = self._retry_on_result
         slow_call_duration = self._slow_call_duration
         track_duration = circuit_breaker is not None and slow_call_duration > 0
+        # Attempts are timed for the slow-call check or for listeners (SUCCESS.duration)
+        measure = track_duration or has_listeners
         last_exc: Optional[Exception] = None
         call_start: float = 0.0
         # Overall deadline shared by all attempts and retry waits (0.0 = none)
@@ -1307,6 +1405,7 @@ class _AsyncExecutor:
             if self._timeout_total > 0:
                 deadline = time.monotonic() + self._timeout_total
 
+        # every attempt returns, raises or continues; the last one cannot continue
         for attempt in range(1, max_attempts + 1):
             if attempt > 1:
                 # Re-check circuit breaker before retry attempts
@@ -1325,8 +1424,8 @@ class _AsyncExecutor:
                     return await self._on_total_timeout(func_name, listeners, last_exc)
 
             try:
-                if track_duration:
-                    call_start = time.monotonic()
+                if measure:
+                    call_start = _monotonic()
 
                 if has_timeout:
                     effective_timeout = timeout_seconds
@@ -1353,7 +1452,7 @@ class _AsyncExecutor:
                 else:
                     result = await func(*args, **kwargs)
 
-                duration = (time.monotonic() - call_start) if track_duration else 0.0
+                duration = (_monotonic() - call_start) if measure else 0.0
 
                 # Check retry_on_result predicate
                 if retry_on_result is not None and retry_on_result(result):
@@ -1393,14 +1492,14 @@ class _AsyncExecutor:
                             )
                         if delay > 0:
                             # Release bulkhead during retry sleep
-                            if bulkhead is not None and bulkhead_held[0]:
+                            if bulkhead is not None and state[0]:
                                 bulkhead.release()
-                                bulkhead_held[0] = False
+                                state[0] = False
                             await asyncio.sleep(delay)
-                            if bulkhead is not None and not bulkhead_held[0]:
+                            if bulkhead is not None and not state[0]:
                                 if not await bulkhead.acquire():
                                     raise BulkheadFullError("Bulkhead full")
-                                bulkhead_held[0] = True
+                                state[0] = True
                         continue
                     # Last attempt: predicate matched but no retries left
                     if has_listeners:
@@ -1437,11 +1536,12 @@ class _AsyncExecutor:
                         attempt=attempt,
                         duration=duration,
                     )
+                state[1] = True
                 return result
 
             except Exception as exc:
                 last_exc = exc
-                duration = (time.monotonic() - call_start) if track_duration else 0.0
+                duration = (_monotonic() - call_start) if measure else 0.0
 
                 # Circuit breaker tracking — ignored exceptions must never record failure
                 if (
@@ -1494,14 +1594,14 @@ class _AsyncExecutor:
                             detail=f"retrying in {delay:.2f}s",
                         )
                     # Release bulkhead during retry sleep
-                    if bulkhead is not None and bulkhead_held[0]:
+                    if bulkhead is not None and state[0]:
                         bulkhead.release()
-                        bulkhead_held[0] = False
+                        state[0] = False
                     await asyncio.sleep(delay)
-                    if bulkhead is not None and not bulkhead_held[0]:
+                    if bulkhead is not None and not state[0]:
                         if not await bulkhead.acquire():
                             raise BulkheadFullError("Bulkhead full") from exc
-                        bulkhead_held[0] = True
+                        state[0] = True
                     continue
 
                 if retry_cfg is not None and attempt >= max_attempts and has_listeners:
@@ -1522,15 +1622,4 @@ class _AsyncExecutor:
                     _emit(listeners, EventType.FAILURE, func_name, error=exc)
                 raise
 
-        # Retries exhausted via retry_on_result (no exception to re-raise)
-        # Note: currently unreachable — last attempt always returns via success path
-        if retry_cfg is not None and has_listeners:  # pragma: no cover
-            _emit(
-                listeners,
-                EventType.RETRY_EXHAUSTED,
-                func_name,
-                attempt=max_attempts,
-            )
-        if last_exc:  # pragma: no cover
-            raise last_exc
-        raise RuntimeError("Unexpected state in retry loop")  # pragma: no cover
+        raise RuntimeError("Unexpected state in retry loop")

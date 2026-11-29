@@ -9,7 +9,7 @@
 | Resilience pattern | One of retry, timeout, circuit breaker, fallback, bulkhead, rate limiter, cache. |
 | `@resilient` | Public decorator in `src/pyresilience/_decorator.py`. Builds a `ResilienceConfig`, picks `_AsyncExecutor` for coroutine functions and `_SyncExecutor` otherwise, and exposes it as `wrapper._executor`. |
 | Executor | `_SyncExecutor` / `_AsyncExecutor` in `src/pyresilience/_executor.py`; hold pre-resolved config plus bulkhead and cache for one decorated function (or one registry name). Circuit breaker, limiter, retry budget and fallback router come from a `_Parts` object that a registry shares between the sync and async executor of a name. |
-| Fast path | Executor mode used when there is no retry, no timeout and no slow-call tracking: calls `_execute_direct` instead of the retry loop. |
+| Fast path | Executor mode used when there is no retry, no timeout, no slow-call tracking and no cache: calls `_execute_direct` instead of the retry loop. |
 | Listener | `ResilienceListener = Callable[[ResilienceEvent], None]`. Exceptions raised by a listener are caught and logged; they never break the wrapped call. |
 | `ResilienceEvent` | Frozen dataclass: `event_type`, `function_name`, `attempt`, `error`, `detail`, `context`, `duration`. |
 | Registry | `ResilienceRegistry`: name to `ResilienceConfig`, with one cached executor per (name, sync/async). Both executors of a name share one `_Parts` (breaker, limits, retry budget, cooldown); bulkhead and cache stay per executor. |
@@ -31,7 +31,7 @@
 | `ignore_on` | On `RetryConfig`: never retried (re-raised immediately). On `CircuitBreakerConfig`: never counted as a failure. Takes precedence over `retry_on` / `error_types`. |
 | `delay_func` | Optional `(attempt, trigger) -> Optional[float]` on `RetryConfig` to override backoff (e.g. `Retry-After`). |
 | `retry_on_result` | Predicate on `RetryConfig`; when true for a returned value, the call is retried without an exception. |
-| Stampede prevention | Per-key lock in the cache path so only one caller computes a missing key. |
+| Stampede prevention | Per-key lock in the cache path so only one caller computes a missing key. Sync: one re-entrant lock per key. Async: one lock per key and event loop, so it holds within one loop. A call chain that already computes the key skips the lock. |
 | In-flight tracking | Lazy counter of running calls, enabled by `enable_in_flight_tracking()` or `shutdown()`. |
 | `resilience_context` | `ContextVar[Optional[dict]]`; its value is copied into `ResilienceEvent.context`. |
 | Contrib | Optional adapters under `src/pyresilience/contrib/`. |

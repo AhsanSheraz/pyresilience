@@ -3,11 +3,33 @@
 from __future__ import annotations
 
 import asyncio
+import contextvars
+import ctypes
+import gc
+import threading
 import time
+from concurrent.futures import Future, ThreadPoolExecutor
+from concurrent.futures import TimeoutError as FuturesTimeoutError
+from typing import Any, Callable, Optional
 
 import pytest
 
-from pyresilience import EventType, ResilienceEvent, TimeoutConfig, resilient
+import pyresilience._executor as executor_module
+from pyresilience import (
+    EventType,
+    ResilienceConfig,
+    ResilienceEvent,
+    TimeoutConfig,
+    resilience_context,
+    resilient,
+)
+from pyresilience._exceptions import ResilienceTimeoutError
+from pyresilience._executor import (
+    _HAS_ASYNC_EXC,
+    _custom_pools,
+    _interrupt_thread,
+    _SyncExecutor,
+)
 
 
 class TestTimeoutSync:
@@ -245,3 +267,271 @@ class TestTimeoutConfigValidation:
     def test_pool_size_must_be_positive(self) -> None:
         with pytest.raises(ValueError, match="pool_size must be >= 1"):
             TimeoutConfig(pool_size=0)
+
+
+class TestTimeoutContextSync:
+    def test_caller_context_var_is_visible_in_timed_call(self) -> None:
+        request_id: contextvars.ContextVar[Optional[str]] = contextvars.ContextVar(
+            "test_timeout_request_id", default=None
+        )
+
+        @resilient(timeout=TimeoutConfig(seconds=2.0))
+        def read_var() -> Optional[str]:
+            return request_id.get()
+
+        token = request_id.set("req-42")
+        try:
+            assert read_var() == "req-42"
+        finally:
+            request_id.reset(token)
+
+    def test_resilience_context_is_visible_in_timed_call(self) -> None:
+        @resilient(timeout=TimeoutConfig(seconds=2.0))
+        def read_context() -> Optional[dict[str, Any]]:
+            return resilience_context.get()
+
+        token = resilience_context.set({"trace_id": "abc"})
+        try:
+            assert read_context() == {"trace_id": "abc"}
+        finally:
+            resilience_context.reset(token)
+
+
+def _call_from_threads(fn: Callable[[], Any], count: int) -> tuple[list[Any], list[float]]:
+    """Call fn from `count` threads at once; return each result (or error) and run time."""
+    results: list[Any] = [None] * count
+    elapsed: list[float] = [0.0] * count
+    barrier = threading.Barrier(count)
+
+    def worker(index: int) -> None:
+        barrier.wait()
+        start = time.monotonic()
+        try:
+            results[index] = fn()
+        except Exception as exc:
+            results[index] = exc
+        elapsed[index] = time.monotonic() - start
+
+    threads = [threading.Thread(target=worker, args=(i,)) for i in range(count)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(timeout=30)
+    assert not any(thread.is_alive() for thread in threads)
+    return results, elapsed
+
+
+class TestTimeoutPoolSync:
+    def test_default_pool_size_is_64(self) -> None:
+        assert TimeoutConfig().pool_size == 64
+
+    def test_64_concurrent_callers_all_succeed(self) -> None:
+        # The barrier only opens when 64 calls are inside at the same time: a pool
+        # with fewer threads leaves it closed and every call fails
+        inside = threading.Barrier(64)
+
+        @resilient(timeout=TimeoutConfig(seconds=15.0))
+        def work() -> str:
+            inside.wait(timeout=10)
+            return "ok"
+
+        results, _ = _call_from_threads(work, 64)
+        assert results == ["ok"] * 64
+
+    def test_pool_size_caps_concurrent_calls(self) -> None:
+        guard = threading.Lock()
+        active = 0
+        peak = 0
+
+        @resilient(timeout=TimeoutConfig(seconds=0.6, pool_size=2))
+        def work() -> str:
+            nonlocal active, peak
+            with guard:
+                active += 1
+                peak = max(peak, active)
+            try:
+                time.sleep(0.4)
+            finally:
+                with guard:
+                    active -= 1
+            return "ok"
+
+        results, elapsed = _call_from_threads(work, 4)
+        # Two callers get a thread at once. The other two wait 0.4s for one, and the
+        # wait counts against their 0.6s timeout, so they cannot finish in time.
+        assert results.count("ok") == 2
+        assert sum(isinstance(r, ResilienceTimeoutError) for r in results) == 2
+        assert peak == 2
+        # Nobody hangs: every caller has its answer soon after the timeout
+        assert max(elapsed) < 3.0
+
+    def test_caller_without_a_free_thread_times_out_and_never_runs(self) -> None:
+        release = threading.Event()
+        started = 0
+
+        @resilient(timeout=TimeoutConfig(seconds=0.2, pool_size=1))
+        def work() -> str:
+            nonlocal started
+            started += 1
+            release.wait(timeout=10)
+            return "ok"
+
+        try:
+            results, elapsed = _call_from_threads(work, 3)
+        finally:
+            release.set()
+        assert all(isinstance(r, ResilienceTimeoutError) for r in results)
+        assert max(elapsed) < 3.0
+        # Let the single worker go through everything that was queued: a call that
+        # was not cancelled would run now
+        work._executor._timeout_pool.shutdown(wait=True)  # type: ignore[attr-defined]
+        assert started == 1
+
+    def test_stuck_call_does_not_block_the_next_call(self) -> None:
+        stuck = True
+
+        @resilient(timeout=TimeoutConfig(seconds=0.3, pool_size=2))
+        def work() -> str:
+            if stuck:
+                time.sleep(1.0)  # a blocking C call: it cannot be interrupted
+            return "ok"
+
+        with pytest.raises(ResilienceTimeoutError):
+            work()
+        stuck = False
+        assert work() == "ok"
+
+    def test_dropped_executors_leave_no_pool_registered(self) -> None:
+        config = ResilienceConfig(timeout=TimeoutConfig(seconds=1.0))
+        gc.collect()
+        before = len(_custom_pools)
+        live = [_SyncExecutor(config) for _ in range(3)]
+        for _ in range(50):
+            _SyncExecutor(config)
+        gc.collect()
+        assert len(_custom_pools) <= before + len(live)
+        assert all(executor._timeout_pool in _custom_pools for executor in live)
+
+
+class _TimeoutOnCue:
+    """Stands in for a timeout pool: each result() waits for `cue`, then reports a timeout.
+
+    The timeout branch of the executor then runs at a known moment instead of at
+    whatever moment the clock picks.
+    """
+
+    def __init__(self, pool: ThreadPoolExecutor, cue: Callable[[Future[Any]], Any]) -> None:
+        self._pool = pool
+        self._cue = cue
+
+    def submit(self, fn: Callable[..., Any], *args: Any) -> _TimeoutOnCueFuture:
+        return _TimeoutOnCueFuture(self._pool.submit(fn, *args), self._cue)
+
+
+class _TimeoutOnCueFuture:
+    def __init__(self, future: Future[Any], cue: Callable[[Future[Any]], Any]) -> None:
+        self._future = future
+        self._cue = cue
+
+    def result(self, timeout: Optional[float] = None) -> Any:
+        self._cue(self._future)
+        raise FuturesTimeoutError()
+
+    def cancel(self) -> bool:
+        return self._future.cancel()
+
+
+class TestTimeoutInterruptGuardSync:
+    def test_call_that_finished_before_the_timeout_branch_is_not_interrupted(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        sent: list[int] = []
+
+        def record(thread_id: int) -> bool:
+            sent.append(thread_id)
+            return True
+
+        monkeypatch.setattr(executor_module, "_interrupt_thread", record)
+
+        @resilient(timeout=TimeoutConfig(seconds=5.0, pool_size=1))
+        def quick() -> str:
+            return "ok"
+
+        executor = quick._executor  # type: ignore[attr-defined]
+        pool = executor._timeout_pool
+        # The timeout is reported only after the call has returned on its worker
+        executor._timeout_pool = _TimeoutOnCue(pool, lambda future: future.result(timeout=10))
+        try:
+            with pytest.raises(ResilienceTimeoutError):
+                quick()
+        finally:
+            executor._timeout_pool = pool
+
+        # The worker is idle again: an interrupt now would hit the pool's own loop
+        assert sent == []
+        assert quick() == "ok"
+        threads = list(pool._threads)
+        assert threads
+        assert all(thread.is_alive() for thread in threads)
+
+    def test_call_still_running_at_the_timeout_is_interrupted_once(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        started = threading.Event()
+        release = threading.Event()
+        workers: list[int] = []
+        sent: list[int] = []
+        futures: list[Future[Any]] = []
+        ended_under_the_guard: list[bool] = []
+
+        def record(thread_id: int) -> bool:
+            sent.append(thread_id)
+            release.set()
+            # The body returns now, but the interrupt is sent under the guard lock
+            # and the call needs that lock to end: it cannot end before we return
+            time.sleep(0.3)
+            ended_under_the_guard.append(futures[0].done())
+            return True
+
+        monkeypatch.setattr(executor_module, "_interrupt_thread", record)
+
+        @resilient(timeout=TimeoutConfig(seconds=5.0, pool_size=1))
+        def blocked() -> str:
+            workers.append(threading.get_ident())
+            started.set()
+            release.wait(timeout=10)
+            return "late"
+
+        def cue(future: Future[Any]) -> None:
+            futures.append(future)
+            started.wait(timeout=10)
+
+        executor = blocked._executor  # type: ignore[attr-defined]
+        pool = executor._timeout_pool
+        # The timeout is reported while the call is inside its body
+        executor._timeout_pool = _TimeoutOnCue(pool, cue)
+        try:
+            with pytest.raises(ResilienceTimeoutError):
+                blocked()
+        finally:
+            release.set()
+            executor._timeout_pool = pool
+
+        assert len(workers) == 1
+        assert sent == workers
+        assert ended_under_the_guard == [False]
+        pool.shutdown(wait=True)
+
+
+class TestInterruptThread:
+    @pytest.mark.skipif(not _HAS_ASYNC_EXC, reason="needs PyThreadState_SetAsyncExc (CPython)")
+    def test_api_error_is_swallowed(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        def broken(*args: Any) -> int:
+            raise RuntimeError("no such thread state")
+
+        monkeypatch.setattr(ctypes.pythonapi, "PyThreadState_SetAsyncExc", broken)
+        assert _interrupt_thread(threading.get_ident()) is False
+
+    def test_returns_false_without_the_api(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.setattr(executor_module, "_HAS_ASYNC_EXC", False)
+        assert _interrupt_thread(threading.get_ident()) is False

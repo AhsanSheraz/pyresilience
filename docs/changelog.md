@@ -1,5 +1,43 @@
 # Changelog
 
+## v0.5.1 (2026-11-29)
+
+### Changes
+- **Django middleware retries only GET, HEAD and OPTIONS**: a request with any other method runs the view once, whatever the failure (5xx response, timeout or other error). A retry would repeat the side effects of the view and read a request body that is already consumed. In 0.5.0 such a request was retried when it timed out. The timeout and the circuit breaker still apply to every method, and one circuit breaker serves them all. `resilient_view` is unchanged. See [Framework Integrations](advanced/frameworks.md)
+- **Sync timeout pool**: the default of `TimeoutConfig.pool_size` is now 64 (was 4), so calls of a sync function with `timeout=` no longer queue behind 4 threads. Each sync function with a timeout has its own pool, and its threads start on demand; functions that share an executor (one registry name, one Flask `Resilience` extension, the views behind the Django middleware) share a pool. The Django middleware has a second pool for the methods it does not retry when `max_attempts` is set. `pool_size` is a hard cap: an extra call waits for a free thread within its timeout and raises `ResilienceTimeoutError` without running when it gets none. See [TimeLimiter](core/timelimiter.md)
+- **`shutdown()`** now closes the timeout pool of every sync function with a timeout: such a function decorated before `shutdown()` raises `RuntimeError` when it is called after it. Before, a function whose `pool_size` was exactly `min(32, os.cpu_count() + 4)` kept working
+- **Direct use of `ResultCache` / `AsyncResultCache`**: `get_key_lock()` / `get_async_key_lock()` now count the caller. Give the lock back with the new `release_key_lock(key, lock)` / `release_async_key_lock(key, lock)` instead of `lock.release()`. The sync key lock is re-entrant, an async key lock belongs to one event loop, and expiry, eviction and `invalidate()` no longer remove key locks. A lock that is not given back stays in the cache until `clear()`: the lock itself for a sync cache, a small entry for an async one. Functions decorated with `@resilient` need no change. See [Cache](core/cache.md)
+- **Shared caches key by function and arguments** (one registry name, one `ResilientDependency`, one Flask `Resilience` extension): a callable that is created for each call is never served from the cache: a `lambda`, a `functools.partial`, and also a method of an object built per request. Pass a module-level function or keep the object. Code that reached into such a cache through the private `_cache` attribute with a key from `ResultCache.make_key()` no longer finds the entry; `clear()` still empties the cache. See [Cache](core/cache.md)
+- **Removed private names** that were never exported: `pyresilience._compat.get_json_dumps`, `pyresilience._logging.call_id_var`, `pyresilience._executor._default_timeout_pool` and `pyresilience._executor._in_flight`
+
+### Bug Fixes
+- **Result cache stores only real successes**: a fallback value and a result rejected by `retry_on_result` are returned but no longer cached. Before, a fallback value could be served from the cache until its `ttl` ran out
+- **Shared cache, separate results**: functions that share one cache no longer read each other's results. Before, two functions registered under one registry name, or called through one FastAPI `ResilientDependency` or one Flask `Resilience` extension, returned whatever the other one had cached for the same arguments. The key of such a shared cache now includes the function. They still share the cache's `max_size` and `ttl`. The cache of a function decorated with `@resilient` is unchanged. See [Cache](core/cache.md)
+- **Async stampede protection**: concurrent calls of an async cached function with the same arguments now run the function once per event loop. Before, each of them ran it. When the function fails, the waiting callers now run it one after the other; in 0.5.0 they ran at the same time
+- **Cache key locks**: the per-key locks are counted and removed when the last caller of a key leaves, so a key whose calls fail no longer leaves a lock behind
+- **Cached function that calls itself**: a cached sync function that calls itself with the same arguments no longer hangs; the inner call runs without the key lock. An async function that does this keeps working
+- **Cache key locked for ever**: a sync timeout that fires while a call waits for the key of a cached function no longer leaves that key locked. Before, a function with `timeout=` that called a slower cached function could lock a key permanently when several callers asked for it
+- **Context variables in sync timeouts**: a sync function with `timeout=` runs in a copy of the caller's context, so `resilience_context`, the active OpenTelemetry span and Flask's request context are visible inside the call
+- **Late thread interrupt**: the interrupt of a timed-out sync call is sent only while the call is still running. Before, a call that returned just as its timeout fired could end an idle pool thread, and the next call handed to that thread timed out
+- **`MetricsCollector` latency**: recorded for every call that ends with `success` or `failure`, first-try successes included, from the start of the call. Expect `avg_latency_ms` and `p99_latency_ms` to change. The collector keeps no per-call state any more. See [Observability](advanced/observability.md)
+- **`SUCCESS` event `duration`**: the real run time of the successful attempt with every configuration. Before, it was `0.0` with `retry=` or `timeout=` and no slow-call tracking, so the `PrometheusListener` histogram recorded zeros
+- **Graceful shutdown could block**: with in-flight tracking on (`enable_in_flight_tracking()` or `shutdown()`), a decorated call or `shutdown(wait=True)` could block for ever when the garbage collector finalized an abandoned async call on a thread that was inside the tracking code. The tracking lock is now re-entrant, and `shutdown()` polls the in-flight count instead of waiting on an event
+- **Retry backoff overflow**: a very long retry run no longer fails with `OverflowError`; the delay stays capped at `max_delay`
+- **Awaitable fallback results**: for async functions, an awaitable returned by a handler that is not an `async def` function is now awaited, for example `handler=lambda exc: backup()`
+- **Sliding-window circuit breaker**: recording a call takes constant time instead of scanning the whole window
+- **FastAPI `ResilientMiddleware`**: a config with `cache=` or `fallback=` raises `ValueError` when the middleware is created. Before, a cache hit or a fallback ended in a 500 response
+- **Django `ResilientMiddleware` and 5xx responses**: a response with status 500 or above counts as a failure for retry and for the circuit breaker. After the retries the last 5xx response is returned, and an open circuit is answered with 503. Before, `max_attempts` and `circuit_failure_threshold` had no effect on failing views
+- **Django `ResilientMiddleware` under ASGI**: it now works. In 0.5.0 every request served through Django's ASGI handler was answered with 500. One limit remains: with `timeout_seconds` set, an async view runs on an event loop of its own and cannot use objects of the server's event loop. To use them, remove `timeout_seconds` from `PYRESILIENCE_CONFIG` and put the timeout on the views themselves with `@resilient(timeout=...)`. See [Framework Integrations](advanced/frameworks.md)
+- **`ResilientDependency.call()` and Flask `Resilience.call()`**: a callable without `__name__`, such as a `functools.partial`, is now accepted. Before, the call raised `AttributeError`
+- **Flask `Resilience` extension**: no longer registers a `before_request` hook that did nothing. Resilience applies to `resilience.call(...)` and to routes decorated with `resilient_route`
+- **`install_uvloop()`**: the event loop policy `DeprecationWarning` no longer reaches the caller. On a Python without that API it returns `False` and logs a warning that names `uvloop.run(main())`
+
+### Tests
+- 1039 tests (up from 863), 98% branch coverage
+- The unit tests no longer depend on which optional libraries are installed, and `tests/test_compat.py` no longer installs the real uvloop event loop policy
+
+---
+
 ## v0.5.0 (2026-11-14)
 
 ### New Features

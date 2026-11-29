@@ -173,6 +173,6 @@ async def async_charge(amount: float) -> dict:
 Sync and async functions under one name share the circuit breaker, the rate limits, the retry budget and the fallback cooldown state: if `sync_charge` opens the circuit, `async_charge` is blocked too, and both count against the same rate limit.
 
 !!! note
-    Bulkhead slots and cached results stay separate per call style. Sync functions share them with other sync functions, async functions with other async functions.
+    Bulkhead slots and the result cache stay separate per call style. Sync functions share them with other sync functions, async functions with other async functions. Sharing a cache means sharing its `max_size` and `ttl`: every function keeps its own cached results, so two functions called with the same arguments never read each other's entries.
 
 To share state between **processes** as well, add a `SharedStateConfig` to the registered config. See [Shared State](shared-state.md).

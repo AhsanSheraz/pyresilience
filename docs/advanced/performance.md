@@ -107,6 +107,31 @@ Every configuration is within 3% of 0.4.1, which is run-to-run noise. The table 
 because the fastest round is not stable for the sync timeout rows, where every call hops
 through a worker thread. Features that are not configured cost nothing measurable.
 
+### Hot Path Check Against 0.5.0
+
+The same comparison for 0.5.1: working tree against 0.5.0, Windows 11 (x86-64), Python 3.14,
+median of 25 rounds for each side:
+
+| Configuration | 0.5.0 | 0.5.1 | Change |
+|---------------|------:|------:|-------:|
+| `@resilient` (default retry) | 0.95μs | 0.76μs | -19.8% |
+| Retry only | 1.21μs | 1.04μs | -13.9% |
+| Retry + `ignore_on` | 1.21μs | 1.05μs | -13.3% |
+| Retry + `delay_func` | 1.23μs | 1.05μs | -15.0% |
+| Retry + timeout (sync) | 32.97μs | 33.66μs | +2.1% |
+| Retry + circuit breaker | 2.50μs | 2.13μs | -14.6% |
+| All patterns (no cache) | 37.59μs | 34.08μs | -9.3% |
+| Cache (hit) | 3.46μs | 2.94μs | -15.1% |
+
+No configuration is measurably slower than in 0.5.0. The six rows without a sync timeout are 13% to 20%
+faster. Part of that is the call id: 0.5.0 set a context variable with a call id on every call
+(about 0.1μs), and 0.5.1 no longer needs it. The two rows with a sync timeout hop through a
+worker thread and vary from round to round: their fastest rounds are 20.25μs against 21.28μs
+(retry + timeout) and 23.45μs against 22.96μs (all patterns), so the difference between the
+releases is run-to-run noise. The medians of these two rows are higher than in the table
+above, because the cost of the thread hop depends on what else the machine is doing. Compare
+within one table only.
+
 ### Python 3.15
 
 Python 3.15 is supported and tested in CI. On the same machine most benchmark
@@ -127,11 +152,13 @@ pip install pyresilience[fast]
 ```python
 from pyresilience import install_uvloop
 
-install_uvloop()  # Sets uvloop as the default event loop policy
+install_uvloop()  # Sets uvloop as the default event loop policy; returns True on success
 ```
 
 !!! note
-    uvloop is only available on **Linux and macOS** (not Windows). pyresilience gracefully handles this — `install_uvloop()` returns `False` on unsupported platforms.
+    uvloop is only available on **Linux and macOS** (not Windows). pyresilience gracefully handles this — `install_uvloop()` returns `False` on Windows and when uvloop is not installed, and logs nothing.
+
+    `install_uvloop()` uses the asyncio event loop policy API, which is deprecated since Python 3.14 and scheduled for removal in 3.16. The deprecation warning of that API does not reach your code. On a Python without the API, `install_uvloop()` returns `False` and logs a warning on the `pyresilience` logger. Run the program on a uvloop loop directly there, for example `uvloop.run(main())`. If installing fails for another reason, it also returns `False` and logs a warning.
 
     Listener exceptions are logged as warnings (via `logging.warning()`) to prevent broken observability from being silently swallowed, while still protecting the application from listener failures.
 

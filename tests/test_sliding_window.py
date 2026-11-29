@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
+import random
 import time
+from collections import deque
+from typing import Callable, NoReturn
 
 import pytest
 
@@ -271,6 +274,135 @@ class TestSlidingWindowDecorator:
         with pytest.raises(CircuitOpenError, match="Circuit breaker is open"):
             await maybe_fail(False)
         assert call_count == 4
+
+
+class _NoIterWindow(deque):
+    """A window that fails the test when something iterates it."""
+
+    def __iter__(self) -> NoReturn:
+        raise AssertionError("the sliding window was iterated")
+
+
+def _close_after_probe(cb: CircuitBreaker) -> None:
+    assert cb.state == CircuitState.HALF_OPEN
+    cb.record_success()
+
+
+class TestSlidingWindowCounters:
+    """The running failure and slow counters always match the window's entries."""
+
+    def test_recording_never_iterates_the_window(self) -> None:
+        size = 1000
+        cb = CircuitBreaker(CircuitBreakerConfig(sliding_window_size=size, slow_call_duration=0.1))
+        cb._window = _NoIterWindow(maxlen=size)
+
+        # A third of the calls fail and a quarter are slow: the circuit stays closed
+        outcomes: list[tuple[bool, bool]] = []
+        for i in range(3000):
+            is_failure = i % 3 == 0
+            is_slow = i % 4 == 0
+            duration = 0.2 if is_slow else 0.0
+            if is_failure:
+                cb.record_failure(duration)
+            elif i % 2:
+                cb.record_success(duration)
+            else:
+                cb.record_success_atomic(duration)
+            outcomes.append((is_failure, is_slow))
+
+        last = outcomes[-size:]
+        assert cb.metrics == {
+            "failure_rate": sum(1 for is_fail, _ in last if is_fail) / size,
+            "slow_call_rate": sum(1 for _, slow in last if slow) / size,
+            "total_calls": size,
+            "state": "closed",
+        }
+
+    def test_matches_a_brute_force_model(self) -> None:
+        """Metrics and the opening call equal a recount of the last N outcomes."""
+        size, minimum_calls, threshold = 10, 5, 0.6
+        for seed in range(12):
+            cb = CircuitBreaker(
+                CircuitBreakerConfig(
+                    sliding_window_size=size,
+                    minimum_calls=minimum_calls,
+                    failure_rate_threshold=threshold,
+                    slow_call_duration=0.1,
+                    slow_call_rate_threshold=threshold,
+                    recovery_timeout=3600,
+                )
+            )
+            rng = random.Random(seed)
+            outcomes: list[tuple[bool, bool]] = []
+            opened = False
+            for step in range(200):
+                is_failure = rng.random() < 0.3
+                is_slow = rng.random() < 0.3
+                atomic = rng.random() < 0.5
+                # A call that takes exactly slow_call_duration counts as slow
+                duration = 0.1 if is_slow else 0.0
+                if is_failure:
+                    cb.record_failure(duration)
+                elif atomic:
+                    cb.record_success_atomic(duration)
+                else:
+                    cb.record_success(duration)
+                outcomes.append((is_failure, is_slow))
+
+                last = outcomes[-size:]
+                total = len(last)
+                failure_rate = sum(1 for is_fail, _ in last if is_fail) / total
+                slow_rate = sum(1 for _, slow in last if slow) / total
+                if total >= minimum_calls and (failure_rate >= threshold or slow_rate >= threshold):
+                    opened = True
+                assert cb.metrics == {
+                    "failure_rate": failure_rate,
+                    "slow_call_rate": slow_rate,
+                    "total_calls": total,
+                    "state": "open" if opened else "closed",
+                }, f"seed {seed}, call {step}"
+            assert opened, f"seed {seed} never opened the circuit"
+
+    @pytest.mark.parametrize(
+        "close",
+        [
+            CircuitBreaker.reset,
+            CircuitBreaker.force_close,
+            CircuitBreaker.record_success_atomic,
+            _close_after_probe,
+        ],
+    )
+    def test_closing_zeroes_the_counters(self, close: Callable[[CircuitBreaker], object]) -> None:
+        cb = CircuitBreaker(
+            CircuitBreakerConfig(
+                sliding_window_size=4,
+                minimum_calls=2,
+                slow_call_duration=0.1,
+                recovery_timeout=0,
+                success_threshold=1,
+            )
+        )
+        cb.record_failure(duration=0.2)
+        cb.record_failure(duration=0.2)
+        assert cb.metrics == {
+            "failure_rate": 1.0,
+            "slow_call_rate": 1.0,
+            "total_calls": 2,
+            "state": "open",
+        }
+
+        close(cb)
+        assert cb.metrics["total_calls"] == 0
+        assert cb.metrics["state"] == "closed"
+
+        # A new record starts from zero, not from the two calls counted before
+        cb.record_success()
+        assert cb.metrics == {
+            "failure_rate": 0.0,
+            "slow_call_rate": 0.0,
+            "total_calls": 1,
+            "state": "closed",
+        }
 
 
 class TestBackwardCompatibility:

@@ -2,7 +2,17 @@
 
 from __future__ import annotations
 
-from pyresilience import EventType, ResilienceEvent, RetryConfig, resilient
+import asyncio
+import time
+
+from pyresilience import (
+    CacheConfig,
+    EventType,
+    ResilienceEvent,
+    RetryConfig,
+    TimeoutConfig,
+    resilient,
+)
 
 
 class TestEventSystem:
@@ -122,3 +132,92 @@ class TestEventSystem:
         assert len(success) == 1
         assert success[0].duration is not None
         assert success[0].duration >= 0.0
+
+
+def _success_durations(events: list[ResilienceEvent]) -> list[float]:
+    return [e.duration or 0.0 for e in events if e.event_type == EventType.SUCCESS]
+
+
+class TestSuccessDuration:
+    """SUCCESS.duration is the run time of the successful attempt (0.05s body).
+
+    The lower bound is 0.04 for Windows timer precision.
+    """
+
+    def test_duration_with_retry(self) -> None:
+        events: list[ResilienceEvent] = []
+
+        @resilient(retry=RetryConfig(max_attempts=2, delay=0.01), listeners=[events.append])
+        def work() -> str:
+            time.sleep(0.05)
+            return "ok"
+
+        work()
+        durations = _success_durations(events)
+        assert len(durations) == 1
+        assert durations[0] >= 0.04
+
+    def test_duration_with_timeout(self) -> None:
+        events: list[ResilienceEvent] = []
+
+        @resilient(timeout=TimeoutConfig(seconds=5.0), listeners=[events.append])
+        def work() -> str:
+            time.sleep(0.05)
+            return "ok"
+
+        work()
+        durations = _success_durations(events)
+        assert len(durations) == 1
+        assert durations[0] >= 0.04
+
+    def test_duration_with_cache_only(self) -> None:
+        events: list[ResilienceEvent] = []
+
+        @resilient(cache=CacheConfig(), listeners=[events.append])
+        def work(key: str) -> str:
+            time.sleep(0.05)
+            return key
+
+        work("a")
+        durations = _success_durations(events)
+        assert len(durations) == 1
+        assert durations[0] >= 0.04
+
+    async def test_async_duration_with_retry(self) -> None:
+        events: list[ResilienceEvent] = []
+
+        @resilient(retry=RetryConfig(max_attempts=2, delay=0.01), listeners=[events.append])
+        async def work() -> str:
+            await asyncio.sleep(0.05)
+            return "ok"
+
+        await work()
+        durations = _success_durations(events)
+        assert len(durations) == 1
+        assert durations[0] >= 0.04
+
+    async def test_async_duration_with_timeout(self) -> None:
+        events: list[ResilienceEvent] = []
+
+        @resilient(timeout=TimeoutConfig(seconds=5.0), listeners=[events.append])
+        async def work() -> str:
+            await asyncio.sleep(0.05)
+            return "ok"
+
+        await work()
+        durations = _success_durations(events)
+        assert len(durations) == 1
+        assert durations[0] >= 0.04
+
+    async def test_async_duration_with_cache_only(self) -> None:
+        events: list[ResilienceEvent] = []
+
+        @resilient(cache=CacheConfig(), listeners=[events.append])
+        async def work(key: str) -> str:
+            await asyncio.sleep(0.05)
+            return key
+
+        await work("a")
+        durations = _success_durations(events)
+        assert len(durations) == 1
+        assert durations[0] >= 0.04
