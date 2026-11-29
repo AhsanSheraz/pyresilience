@@ -45,7 +45,7 @@ Can also be used bare: `@resilient` applies default retry (3 attempts).
 |-----------|------|---------|-------------|
 | `seconds` | `float` | `30.0` | Timeout duration |
 | `per_attempt` | `bool` | `True` | Per-attempt timeout (`True`) or total deadline (`False`) |
-| `pool_size` | `int` | `4` | Thread pool size for sync timeouts |
+| `pool_size` | `int` | `64` | Most concurrent timed sync calls of this function. Extra calls wait for a free thread, and the wait counts against the timeout |
 | `total_seconds` | `Optional[float]` | `None` | Overall deadline for all attempts and retry waits, on top of the per-attempt `seconds`. Requires `per_attempt=True` |
 | `stream_idle_seconds` | `Optional[float]` | `None` | Max wait for the first item and between items when the result is an iterator or async iterator |
 
@@ -87,7 +87,7 @@ Can also be used bare: `@resilient` applies default retry (3 attempts).
 | `cooldown` | `float` | `0.0` | Seconds a failing target (the function or an alternative) is skipped. `0` disables |
 | `cooldown_threshold` | `int` | `1` | Consecutive failures that start a cooldown |
 
-`FallbackConfig()` is safe to call with no arguments. The handler can be an async function when decorating async functions. See [Fallback](core/fallback.md).
+`FallbackConfig()` is safe to call with no arguments. The handler can be an async function when decorating async functions; any awaitable it returns is awaited. See [Fallback](core/fallback.md).
 
 ### `BulkheadConfig`
 
@@ -219,7 +219,7 @@ resilience_context.set({"trace_id": "abc-123"})
 
 ### `shutdown()`
 
-Drains in-flight calls and releases thread pool resources. Call during application shutdown.
+Drains in-flight calls and releases thread pool resources. Call during application shutdown. It closes the timeout pool of every sync function with a timeout: calling such a function after `shutdown()` raises `RuntimeError`.
 
 ```python
 from pyresilience import shutdown
@@ -321,9 +321,9 @@ In-memory metrics collector.
 
 | Method/Property | Description |
 |----------------|-------------|
-| `summary()` | Overall metrics dict |
-| `get_counts(function_name=None)` | Event counts |
-| `get_latencies(function_name=None)` | Latency percentiles |
+| `summary()` | Per-function dict: event counts, total calls, success rate, average and p99 latency |
+| `get_counts(function_name=None)` | Event counts per function |
+| `get_latencies(function_name=None)` | Latency samples in seconds per function (the last 10,000) |
 | `reset()` | Reset all metrics |
 
 ## Events
@@ -338,7 +338,7 @@ In-memory metrics collector.
 | `error` | `BaseException?` | The exception, if any |
 | `detail` | `str` | Additional detail |
 | `context` | `Optional[dict]` | Request-scoped metadata from `resilience_context` |
-| `duration` | `Optional[float]` | Call duration in seconds (set on SUCCESS events) |
+| `duration` | `Optional[float]` | Duration of the successful attempt in seconds (set on SUCCESS events) |
 
 ### `EventType`
 

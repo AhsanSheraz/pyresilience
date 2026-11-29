@@ -55,7 +55,7 @@ Not applicable.
 | File | Responsibility |
 |---|---|
 | `src/pyresilience/_types.py` | `RetryConfig`, `RetryBudgetConfig` and validation |
-| `src/pyresilience/_executor.py` | `_compute_delay`, `_resolve_delay`, `_execute_with_retry` (sync and async), `_on_total_timeout` (stops retrying when the overall deadline is spent: `TimeoutConfig.total_seconds` or `per_attempt=False`; see `executor-pipeline.md`) |
+| `src/pyresilience/_executor.py` | `_compute_delay` (a backoff too large for a float, `OverflowError`, gives `max_delay`, or 0.0 when `delay` is 0), `_resolve_delay`, `_execute_with_retry` (sync and async; each ends with `raise RuntimeError("Unexpected state in retry loop")` after the loop, reached only when the loop runs no attempt, for example `max_attempts` set to 0 after construction), `_on_total_timeout` (stops retrying when the overall deadline is spent: `TimeoutConfig.total_seconds` or `per_attempt=False`; see `executor-pipeline.md`) |
 | `src/pyresilience/_retry_budget.py` | `RetryBudget` |
 | `src/pyresilience/_shared.py` | `_SyncedRetryBudget` (cross-process budget; `shared-state.md`) |
 | `src/pyresilience/contrib/http.py` | `retry_on_status`, `retry_after_delay` (`rate_limit_feedback` is covered in `rate-limiting.md`) |

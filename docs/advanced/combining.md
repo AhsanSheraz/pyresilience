@@ -39,7 +39,7 @@ Incoming call
  [7. Function Call]
      |
      v
- Store in cache (if configured)
+ Store in cache (if configured; successful results only)
      |
      v
  Return result
@@ -177,7 +177,7 @@ def resilient_call() -> dict:
 
 ### Async Fallback Handlers
 
-The fallback handler can be an async function when used with async decorated functions. pyresilience detects this via `asyncio.iscoroutinefunction` and awaits it automatically:
+The fallback handler can be an async function when used with async decorated functions. pyresilience awaits whatever the handler returns when it is awaitable, so a sync handler that returns a coroutine (`lambda exc: backup()`) works as well:
 
 ```python
 async def fetch_from_backup(exc: Exception) -> dict:

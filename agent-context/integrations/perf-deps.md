@@ -9,8 +9,7 @@
 ## Behaviour
 
 - `has_uvloop()`: false on `win32`, otherwise `importlib.util.find_spec("uvloop")`. `has_orjson()`: `find_spec("orjson")`. Both are public (`__all__`).
-- `install_uvloop()`: sets `uvloop.EventLoopPolicy()` through `asyncio.set_event_loop_policy`; returns `False` when uvloop is missing or any exception occurs. It is never called automatically.
-- `get_json_dumps()` in `_compat.py` returns `orjson.dumps` or `json.dumps`.
+- `install_uvloop()`: sets `uvloop.EventLoopPolicy()` through `asyncio.set_event_loop_policy` and keeps the `DeprecationWarning` of that API from the caller; returns `False` without a log when uvloop is missing (or on Windows), and `False` with one WARNING on the `pyresilience` logger when this Python has no `asyncio.set_event_loop_policy` (the message names `uvloop.run(main())`) or any exception occurs (with the traceback). It is never called automatically.
 - `JsonEventLogger` uses `_logging._make_dumps()`: with orjson it decodes `orjson.dumps(obj)` to `str`; otherwise `json.dumps(obj, default=str)`.
 
 ---

@@ -58,7 +58,7 @@ None beyond the executors (`_execute_routed` in each executor, selected in `_ent
 
 | File | Responsibility |
 |---|---|
-| `src/pyresilience/_fallback.py` | `_apply_fallback`, `_apply_fallback_async`, `_needs_router`, `_Target`, `_FallbackRouter` |
+| `src/pyresilience/_fallback.py` | `_apply_fallback`, `_apply_fallback_async` (awaits whatever awaitable a callable handler returns, on the plain and the router path; the sync `_apply_fallback` returns it as it is), `_needs_router`, `_Target`, `_FallbackRouter` |
 | `src/pyresilience/_types.py` | `FallbackConfig` (`alternatives`, `cooldown`, `cooldown_threshold`), `EventType.COOLDOWN` |
 | `src/pyresilience/_executor.py` | `_execute_routed` (sync and async) |
 | `src/pyresilience/_parts.py` | builds the router |

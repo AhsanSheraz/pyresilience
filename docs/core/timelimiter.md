@@ -17,11 +17,24 @@ Attempt 2: [── 3s ──] SUCCESS!
 
 | Mode | How it works |
 |------|-------------|
-| **Sync** | Runs the function in a thread pool, uses `future.result(timeout=...)` with best-effort thread cancellation |
+| **Sync** | Runs the function in the caller's context on a thread pool that belongs to this function, uses `future.result(timeout=...)` with best-effort thread cancellation |
 | **Async** | Uses `asyncio.wait_for(coro, timeout=...)` |
 
 !!! note "Thread Cancellation (Sync)"
-    On CPython, when a sync function exceeds its timeout, pyresilience uses `ctypes.pythonapi.PyThreadState_SetAsyncExc` for best-effort thread interruption. This raises an exception in the worker thread so it can clean up. However, blocking C extensions (e.g., `socket.recv()` without a timeout) cannot be interrupted. The original exception chain is preserved via `from exc`.
+    On CPython, when a sync function exceeds its timeout, pyresilience uses `ctypes.pythonapi.PyThreadState_SetAsyncExc` for best-effort thread interruption. This raises an exception in the worker thread so it can clean up. The interrupt is sent only while the call is still running: a call that returned just as its timeout fired is not interrupted. However, blocking C extensions (e.g., `socket.recv()` without a timeout) cannot be interrupted. The original exception chain is preserved via `from exc`.
+
+    The exception can arrive at any point of the call, also between taking and releasing a lock: in your code, or in a library the call runs, a nested `@resilient` function with `cache=` included. In rare cases such a lock stays held. Give blocking operations their own timeout (socket, HTTP client, database driver), so that the thread interrupt is the last resort and not the usual way a call ends.
+
+!!! note "Concurrency (Sync)"
+    Each sync function with a timeout has its own thread pool. Its threads start when they are needed and are reused. `pool_size` (default 64) is a hard cap: at most that many calls of the function run at once.
+
+    - A call above the cap waits for a free thread, and the wait counts against its timeout. A call that gets no thread in time raises `ResilienceTimeoutError` and never runs, so no caller waits longer than its timeout.
+    - A timed-out call that cannot be interrupted keeps its thread until it returns. Later calls run on the other threads. Python joins pool threads at interpreter exit, so a call that is still stuck then delays the exit.
+    - Idle threads stay alive until `shutdown()` or interpreter exit. After `shutdown()` the pools are closed: a sync function with a timeout that was decorated before `shutdown()` raises `RuntimeError` when it is called.
+    - The threads of all pools add up. 30 timed functions that each ran 32 calls at once keep 960 idle threads. Lower `pool_size` for functions that never need 64 concurrent calls, or let functions share one pool through a registry name.
+    - Functions that share an executor share its pool and its cap: sync functions under one [registry](../advanced/registry.md) name, calls through one Flask `Resilience` extension, and the views behind the Django middleware. When `max_attempts` is set, the Django middleware has two pools: one for GET, HEAD and OPTIONS requests and one for all other methods.
+
+    The function runs in a copy of the caller's context. Context variables set by the caller are visible in it, for example `resilience_context`, the active OpenTelemetry span and Flask's request context. Values set inside the function do not reach the caller. The function still runs in another thread: `threading.local` values and objects tied to the calling thread are not available in it.
 
 ## Configuration
 
@@ -42,7 +55,7 @@ config = TimeoutConfig(
 | `per_attempt` | `bool` | `True` | Whether `seconds` applies per attempt or as a total deadline |
 | `total_seconds` | `Optional[float]` | `None` | Overall deadline for all attempts and retry waits, enforced together with the per-attempt `seconds`. Requires `per_attempt=True` |
 | `stream_idle_seconds` | `Optional[float]` | `None` | Idle limit for results that are iterators or async iterators |
-| `pool_size` | `int` | `4` | Thread pool size for sync timeouts |
+| `pool_size` | `int` | `64` | Most sync calls of this function that can run at once under the timeout. A hard cap: extra calls wait for a free thread, and the wait counts against the timeout (see "Concurrency (Sync)" above) |
 
 ## Usage
 

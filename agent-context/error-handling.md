@@ -34,6 +34,7 @@ Where each exception is raised by the library.
 - `BulkheadFullError(ResilienceError)`.
 - `RateLimitExceededError(ResilienceError)` - defined in `_exceptions.py`, re-exported from `_rate_limiter.py`.
 - `ResilienceTimeoutError(ResilienceError, TimeoutError)` - also a builtin `TimeoutError` for backward compatibility.
+- `_ServerErrorResponse(Exception)` - private to `contrib/django.py` and not a `ResilienceError`: it carries a 5xx response through the executor and is always caught by the middleware, so no caller sees it (`integrations/django.md`).
 
 ## Config Validation (`ValueError` in `__post_init__`, `src/pyresilience/_types.py`)
 
@@ -50,7 +51,7 @@ Where each exception is raised by the library.
 | `CacheConfig` | `max_size must be >= 1`; `ttl must be >= 0` |
 | `RetryBudgetConfig` | `max_retries must be >= 1`; `refill_rate must be > 0` |
 
-Other validation: `contrib/http.py` `retry_on_status()` raises `ValueError` with no codes and `TypeError` for non-int codes; `retry_after_delay()` raises `ValueError("max_wait must be > 0")`; `rate_limit_feedback()` raises `ValueError("max_pause must be > 0")`; `llm_policy(tokens_per_minute=...)` without `token_cost` or `token_usage` raises `ValueError("tokens_per_minute requires token_cost or token_usage")`. Optional-dependency listeners raise `ImportError` at construction (`OpenTelemetryListener`, `PrometheusListener`); Flask `Resilience.executor` raises `RuntimeError` before `init_app()`; `ResilienceRegistry.get_or_default` / decorator creation raises `KeyError` for unknown names with no default.
+Other validation: `contrib/http.py` `retry_on_status()` raises `ValueError` with no codes and `TypeError` for non-int codes; `retry_after_delay()` raises `ValueError("max_wait must be > 0")`; `rate_limit_feedback()` raises `ValueError("max_pause must be > 0")`; `llm_policy(tokens_per_minute=...)` without `token_cost` or `token_usage` raises `ValueError("tokens_per_minute requires token_cost or token_usage")`; `contrib/fastapi.py` `ResilientMiddleware(app, config)` raises `ValueError("ResilientMiddleware does not support cache=: ...")` (or `fallback=`) when the config sets one of them. Optional-dependency listeners raise `ImportError` at construction (`OpenTelemetryListener`, `PrometheusListener`); Flask `Resilience.executor` raises `RuntimeError` before `init_app()`; `ResilienceRegistry.get_or_default` / decorator creation raises `KeyError` for unknown names with no default.
 
 <!-- /agent-updatable -->
 

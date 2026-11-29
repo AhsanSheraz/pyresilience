@@ -46,6 +46,8 @@ print(has_orjson())   # True if orjson is available
 install_uvloop()      # Installs uvloop as the default event loop policy
 ```
 
+`install_uvloop()` returns `True` when uvloop was installed. It returns `False` on Windows and without uvloop. On a Python without the asyncio event loop policy API it also returns `False` and logs a warning: run the program with `uvloop.run(main())` there. See [Performance](../advanced/performance.md#uvloop).
+
 ## From Source
 
 ```bash
@@ -64,5 +66,5 @@ pip install -e ".[dev]"
 
 ```python
 import pyresilience
-print(pyresilience.__version__)  # 0.2.0
+print(pyresilience.__version__)  # 0.5.1
 ```

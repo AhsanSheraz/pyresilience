@@ -51,7 +51,7 @@ Registry-shared breakers: `health_check(registry)` reads `executor._circuit_brea
 
 | File | Responsibility |
 |---|---|
-| `src/pyresilience/_circuit_breaker.py` | `CircuitBreaker` |
+| `src/pyresilience/_circuit_breaker.py` | `CircuitBreaker`. Sliding window: the running counters `_window_failures` and `_window_slow` hold the number of failure and slow flags in `_window`, so recording a call never iterates the window. Change `_window` only through `_record_window()` and `_clear_window()` (both called with the lock held); a direct `append` or `clear` makes the counters drift |
 | `src/pyresilience/_types.py` | `CircuitBreakerConfig`, `CircuitState` |
 | `src/pyresilience/_shared_breaker.py` | `_SyncedCircuitBreaker(CircuitBreaker)`: shares the open state (and the consecutive failure streak) across processes through `sync()`; see `shared-state.md` |
 | `src/pyresilience/_parts.py` | builds the plain or synced breaker; one breaker per registry name is shared by the sync and async executors |

@@ -41,11 +41,11 @@ None. Components are constructed from config in the executor `__init__`; shared 
 
 - The library logs only through `logging.getLogger("pyresilience")` (`_executor.py`, `_logging.py`). `print()` appears only in `__main__.py`.
 - Events are the primary observability channel; add an `EventType` rather than ad-hoc logging for new behaviours.
-- Per-call context uses `contextvars` (`call_id_var`, `resilience_context`) so it survives `await`; never use `threading.local` for async-touching state.
+- Per-call context uses `contextvars` (`_call_start`, `resilience_context`) so it survives `await`; never use `threading.local` for async-touching state.
 
 ## Transaction Management
 
-Not applicable (no persistence). The analogous rule is state safety: every stateful object guards mutation with `threading.Lock` (sync) and the async siblings rely on single-threaded event-loop semantics or `asyncio` primitives (see `AsyncBulkhead`, `AsyncRateLimiter`, `AsyncResultCache`).
+Not applicable (no persistence). The analogous rule is state safety: every stateful object guards mutation with `threading.Lock` (sync) and the async siblings rely on single-threaded event-loop semantics or `asyncio` primitives (see `AsyncBulkhead`, `AsyncRateLimiter`, `AsyncResultCache`). Two locks are `threading.RLock` on purpose, because the cleanup of an abandoned async call can run on a thread that already holds them: `_in_flight_lock` (`_executor.py`) and the key-lock table lock of `AsyncResultCache` (`_cache.py`).
 
 ## Error Handling
 

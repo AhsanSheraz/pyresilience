@@ -15,13 +15,39 @@ call(args) ──> Cache HIT? ──yes──> Return cached result
            Execute with all other patterns
                    |
                    v
-           Store result in cache
+           Store result in cache (successful calls only)
 ```
 
 The cache uses:
 
 - **LRU eviction** — Least Recently Used entries are evicted when the cache reaches `max_size`
 - **TTL expiration** — Entries expire after `ttl` seconds
+
+### What Gets Cached
+
+Only the result of a successful call is stored. `None` and other falsy results are results too, and they are cached.
+
+These are not stored:
+
+- **Fallback values.** The caller gets the fallback value, and the next call runs the function again.
+- **Results rejected by `retry_on_result`.** When the retries run out, the last result is returned to the caller but not cached. A result that is accepted after retries is cached.
+- **Errors.** A call that raises stores nothing.
+- **Rejected calls.** A call rejected by the circuit breaker, rate limiter or bulkhead does not run the function, so nothing is stored, also when a fallback answers it.
+
+```python
+from pyresilience import resilient, CacheConfig, FallbackConfig
+
+@resilient(
+    cache=CacheConfig(ttl=60.0),
+    fallback=FallbackConfig(handler={"status": "degraded"}),
+)
+def get_status() -> dict:
+    return requests.get("https://api.example.com/status").json()
+
+get_status()  # API down: returns {"status": "degraded"}, nothing is cached
+get_status()  # API back: calls the API and caches the real result
+get_status()  # Returns the cached result
+```
 
 ## Configuration
 
@@ -67,6 +93,13 @@ def search(query: str, page: int = 1) -> list:
 search("python", page=1)  # Cached separately from:
 search("python", page=2)  # Different key due to different args
 ```
+
+A function decorated with `@resilient` has a cache of its own. Some caches serve several functions: functions registered under one [registry](../advanced/registry.md) name, and functions called through one FastAPI `ResilientDependency` or one Flask `Resilience` extension. There the function is part of the key as well, so each function keeps its own results. They share the cache's `max_size` and `ttl`, not its entries.
+
+!!! note "Shared caches identify a function by the object"
+    In a shared cache, a callable that is created for each call is a new function every time and is never served from the cache: a `lambda`, a `functools.partial`, and also a method of an object that is built per request. `resilience.call(repo.get_user, 42)` is cached per `repo` object, as with `functools.lru_cache` on a method. Such entries stay until `max_size` pushes them out. Pass a module-level function, or keep the object.
+
+    A proxy is a different case. A werkzeug `LocalProxy`, for example, takes its hash from the object it points to at the time of the call, but the cache keeps the proxy and not that object. When that object is gone, the object of a later request can get the same hash, and the later request is then served the result of the earlier one. Pass the real object or a method of it, not the proxy.
 
 ### No Expiration
 
@@ -117,6 +150,12 @@ async def async_get_user(user_id: int) -> dict:
 
 When a cache key expires under high concurrency, many threads or coroutines may simultaneously attempt to recompute the value (thundering herd). pyresilience prevents this with **per-key locking and a double-check pattern**: only one thread/coroutine computes per cache key while others wait for the result. This eliminates redundant work and protects downstream services from load spikes.
 
+It also holds while calls fail. Callers of one key keep sharing one lock, so a failing key is still computed by one caller at a time.
+
+For async functions the lock belongs to the running event loop. Callers on one event loop share it. Callers on different event loops, for example one `asyncio.run()` per thread, do not wait for each other, and each loop computes the value once.
+
+A cached function can call itself with the same arguments. The inner call runs without the key lock, and the result of the outer call is the one that stays cached.
+
 No configuration is needed — stampede prevention is always active.
 
 ## Events
@@ -158,6 +197,21 @@ print(cache.stats)
 # Clear all
 cache.clear()
 ```
+
+### Key Locks
+
+`get_key_lock(key)` returns the per-key lock that the decorator uses for stampede prevention. It counts the caller, so give the lock back with `release_key_lock(key, lock)`, not with `lock.release()`. A lock that is not given back this way stays in the cache until `clear()`.
+
+```python
+lock = cache.get_key_lock(key)   # counts this caller
+try:
+    lock.acquire()               # one caller per key at a time
+    cache.put(key, {"name": "Alice"})
+finally:
+    cache.release_key_lock(key, lock)   # not lock.release()
+```
+
+`release_key_lock()` releases the lock only when the calling thread holds it. `AsyncResultCache` has `get_async_key_lock(key)` and `release_async_key_lock(key, lock)`; pass `held=False` to that release when the lock was not acquired. A key lock that is not given back stays in the cache until `clear()`: the lock itself for `ResultCache`, a small entry for `AsyncResultCache`, which holds its locks weakly.
 
 ## Cache Statistics
 
