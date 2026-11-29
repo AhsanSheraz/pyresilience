@@ -11,6 +11,7 @@ from pyresilience import (
     RetryConfig,
     resilient,
 )
+from pyresilience._executor import _compute_delay
 
 
 class TestRetrySync:
@@ -124,6 +125,40 @@ class TestRetryAsync:
 
         with pytest.raises(ValueError, match="boom"):
             await always_fails()
+
+
+class TestRetryLoopGuard:
+    """A max_attempts changed to 0 after validation must fail loudly, not return None."""
+
+    def test_sync_loop_without_an_attempt_raises(self) -> None:
+        call_count = 0
+        config = RetryConfig(max_attempts=3, delay=0.01)
+        config.max_attempts = 0
+
+        @resilient(retry=config)
+        def never_called() -> str:
+            nonlocal call_count
+            call_count += 1
+            return "ok"
+
+        with pytest.raises(RuntimeError, match="Unexpected state in retry loop"):
+            never_called()
+        assert call_count == 0
+
+    async def test_async_loop_without_an_attempt_raises(self) -> None:
+        call_count = 0
+        config = RetryConfig(max_attempts=3, delay=0.01)
+        config.max_attempts = 0
+
+        @resilient(retry=config)
+        async def never_called() -> str:
+            nonlocal call_count
+            call_count += 1
+            return "ok"
+
+        with pytest.raises(RuntimeError, match="Unexpected state in retry loop"):
+            await never_called()
+        assert call_count == 0
 
 
 class TestBareDecorator:
@@ -891,3 +926,51 @@ class TestRetryDelayFuncAsync:
         result = await fails_once()
         assert result == "ok"
         assert call_count == 2
+
+
+class TestBackoffOverflow:
+    """The backoff power stops being representable around attempt 1025 (factor 2)."""
+
+    def test_factor_two_at_a_huge_attempt_gives_max_delay(self) -> None:
+        cfg = RetryConfig(delay=1.0, backoff_factor=2.0, max_delay=30.0, jitter=False)
+        assert _compute_delay(cfg, 2000) == 30.0
+
+    def test_factor_three_at_a_huge_attempt_gives_max_delay(self) -> None:
+        cfg = RetryConfig(delay=1.0, backoff_factor=3.0, max_delay=30.0, jitter=False)
+        assert _compute_delay(cfg, 700) == 30.0
+
+    def test_default_max_delay_gives_a_finite_delay(self) -> None:
+        """No max_delay configured: the default cap applies, jitter included."""
+        cfg = RetryConfig(delay=1.0, backoff_factor=2.0)
+        delay = _compute_delay(cfg, 2000)
+        assert 6.0 <= delay <= 60.0
+
+    def test_zero_delay_stays_zero(self) -> None:
+        cfg = RetryConfig(delay=0, backoff_factor=2.0, jitter=False)
+        assert _compute_delay(cfg, 5000) == 0.0
+
+    def test_long_retry_run_raises_the_function_error(self) -> None:
+        call_count = 0
+
+        @resilient(retry=RetryConfig(max_attempts=1030, delay=0))
+        def always_fails() -> str:
+            nonlocal call_count
+            call_count += 1
+            raise ValueError("boom")
+
+        with pytest.raises(ValueError, match="boom"):
+            always_fails()
+        assert call_count == 1030
+
+    async def test_long_async_retry_run_raises_the_function_error(self) -> None:
+        call_count = 0
+
+        @resilient(retry=RetryConfig(max_attempts=1030, delay=0))
+        async def always_fails() -> str:
+            nonlocal call_count
+            call_count += 1
+            raise ValueError("boom")
+
+        with pytest.raises(ValueError, match="boom"):
+            await always_fails()
+        assert call_count == 1030

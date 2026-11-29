@@ -102,7 +102,7 @@ def resilient(
         # Default name of this function's state in a shared backend
         state_key = f"{fn.__module__}.{fn.__qualname__}"
         if inspect.iscoroutinefunction(fn):
-            executor = _AsyncExecutor(config, state_key=state_key)
+            executor = _AsyncExecutor(config, state_key=state_key, single_function=True)
 
             @functools.wraps(fn)
             async def async_wrapper(*args: Any, **kwargs: Any) -> Any:
@@ -111,7 +111,7 @@ def resilient(
             async_wrapper._executor = executor  # type: ignore[attr-defined]
             return async_wrapper  # type: ignore[return-value]
         else:
-            executor_sync = _SyncExecutor(config, state_key=state_key)
+            executor_sync = _SyncExecutor(config, state_key=state_key, single_function=True)
 
             @functools.wraps(fn)
             def sync_wrapper(*args: Any, **kwargs: Any) -> Any:

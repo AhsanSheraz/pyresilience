@@ -10,10 +10,14 @@ Usage::
 
     app = Flask(__name__)
 
-    # Option 1: Extension — applies resilience to all routes
+    # Option 1: Extension — run calls through resilience.call(...)
     resilience = Resilience(app, config=ResilienceConfig(
         timeout=TimeoutConfig(seconds=30),
     ))
+
+    @app.route("/report")
+    def get_report():
+        return resilience.call(external_api.get_report)
 
     # Option 2: Per-route decorator
     @app.route("/data")
@@ -39,7 +43,9 @@ F = TypeVar("F", bound=Callable[..., Any])
 
 
 class Resilience:
-    """Flask extension that applies resilience patterns to request handling.
+    """Flask extension holding one executor; resilience applies only to calls made
+    through ``call()`` or to routes decorated with ``resilient_route``. It does not
+    wrap routes by itself.
 
     Usage::
 
@@ -73,12 +79,7 @@ class Resilience:
         resolved_config = config or ResilienceConfig()
         self._executor = _SyncExecutor(resolved_config)
 
-        app.before_request(self._before_request)
         app.extensions["pyresilience"] = self
-
-    def _before_request(self) -> None:
-        # Store executor in app context for potential per-request use
-        pass
 
     @property
     def executor(self) -> _SyncExecutor:
@@ -89,7 +90,9 @@ class Resilience:
 
     def call(self, func: Callable[..., Any], *args: Any, **kwargs: Any) -> Any:
         """Execute a function with resilience patterns."""
-        return self.executor.execute(func, func.__name__, *args, **kwargs)
+        # A callable object or a functools.partial has no __name__
+        name = getattr(func, "__name__", type(func).__name__)
+        return self.executor.execute(func, name, *args, **kwargs)
 
 
 def resilient_route(

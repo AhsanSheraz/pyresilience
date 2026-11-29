@@ -3,22 +3,26 @@
 from __future__ import annotations
 
 import sys
+import time
 import types
 from typing import Any, ClassVar
 
 import pytest
 
+from pyresilience import RetryConfig, resilient
 from pyresilience._types import EventType, ResilienceEvent
 
 
 class TestPrometheusListenerMissing:
-    """Tests when prometheus_client is NOT installed."""
+    """Tests when prometheus_client is NOT available."""
 
-    def test_raises_import_error_without_prometheus(self) -> None:
-        from pyresilience.contrib.prometheus import PrometheusListener
+    def test_raises_import_error_without_prometheus(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        import pyresilience.contrib.prometheus as prom_mod
 
+        # Holds with or without prometheus-client installed
+        monkeypatch.setattr(prom_mod, "_HAS_PROMETHEUS", False)
         with pytest.raises(ImportError, match="prometheus-client is required"):
-            PrometheusListener()
+            prom_mod.PrometheusListener()
 
 
 class _FakeLabelWrapper:
@@ -26,12 +30,14 @@ class _FakeLabelWrapper:
 
     def __init__(self) -> None:
         self.value = 0.0
+        self.observed: list[float] = []
 
     def inc(self, amount: float = 1.0) -> None:
         self.value += amount
 
     def observe(self, value: float) -> None:
         self.value = value
+        self.observed.append(value)
 
 
 class _FakeCounter:
@@ -238,5 +244,29 @@ class TestPrometheusListenerWithMock:
 
             histogram = fake_histogram.instances[0]
             assert len(histogram._label_wrappers) == 0
+        finally:
+            self._uninstall_mock_prometheus()
+
+    def test_duration_observed_with_retry(self) -> None:
+        _fake_counter, fake_histogram = self._install_mock_prometheus()
+        try:
+            from pyresilience.contrib.prometheus import PrometheusListener
+
+            listener = PrometheusListener()
+
+            @resilient(retry=RetryConfig(max_attempts=2, delay=0.01), listeners=[listener])
+            def api_call() -> str:
+                time.sleep(0.05)
+                return "ok"
+
+            for _ in range(3):
+                api_call()
+
+            histogram = fake_histogram.instances[0]
+            key = tuple(sorted({"function_name": "api_call"}.items()))
+            observed = histogram._label_wrappers[key].observed
+            assert len(observed) == 3
+            # each call runs 0.05s (use 0.04 for Windows timer precision)
+            assert all(value >= 0.04 for value in observed)
         finally:
             self._uninstall_mock_prometheus()

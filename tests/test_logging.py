@@ -3,19 +3,30 @@
 from __future__ import annotations
 
 import asyncio
+import contextvars
 import json
 import logging
+import time
+from typing import Generator
 
 import pytest
 
 from pyresilience import (
+    BulkheadConfig,
+    BulkheadFullError,
+    CircuitBreakerConfig,
+    CircuitOpenError,
     EventType,
+    FallbackConfig,
     JsonEventLogger,
     MetricsCollector,
     ResilienceEvent,
+    ResilienceTimeoutError,
     RetryConfig,
+    TimeoutConfig,
     resilient,
 )
+from pyresilience._logging import _call_start
 
 
 class TestJsonEventLogger:
@@ -145,7 +156,7 @@ class TestMetricsCollector:
 
         ok_func()
         latencies = metrics.get_latencies("ok_func")
-        assert "ok_func" in latencies
+        assert len(latencies["ok_func"]) == 1
 
     def test_get_counts_all(self) -> None:
         metrics = MetricsCollector()
@@ -238,7 +249,7 @@ class TestLoggingLatencyTracking:
 
 class TestMetricsCollectorCallIdDefault:
     def test_metrics_without_executor_skips_latency(self) -> None:
-        """Calling MetricsCollector directly (call_id=-1) skips latency tracking."""
+        """Calling MetricsCollector directly (no executor context) skips latency tracking."""
         metrics = MetricsCollector()
         event = ResilienceEvent(
             event_type=EventType.SUCCESS,
@@ -248,7 +259,7 @@ class TestMetricsCollectorCallIdDefault:
         metrics(event)
         counts = metrics.get_counts("manual_func")
         assert counts["manual_func"]["success"] == 1
-        # No latency should be tracked since call_id was never set
+        # No latency should be tracked since no executor set the call start
         latencies = metrics.get_latencies("manual_func")
         assert len(latencies.get("manual_func", [])) == 0
 
@@ -279,3 +290,244 @@ class TestOrjsonDumps:
         parsed = json.loads(result)
         assert parsed["key"] == "value"
         assert parsed["num"] == 42
+
+
+class TestMetricsCollectorLatency:
+    def test_every_plain_call_is_measured(self) -> None:
+        metrics = MetricsCollector()
+
+        @resilient(listeners=[metrics])
+        def plain() -> str:
+            return "ok"
+
+        for _ in range(10):
+            plain()
+        assert len(metrics.get_latencies("plain")["plain"]) == 10
+
+    async def test_every_plain_async_call_is_measured(self) -> None:
+        metrics = MetricsCollector()
+
+        @resilient(listeners=[metrics])
+        async def plain() -> str:
+            return "ok"
+
+        for _ in range(10):
+            await plain()
+        assert len(metrics.get_latencies("plain")["plain"]) == 10
+
+    def test_latency_covers_the_whole_call_with_retry_wait(self) -> None:
+        metrics = MetricsCollector()
+        calls = 0
+
+        @resilient(
+            retry=RetryConfig(max_attempts=2, delay=0.05, jitter=False),
+            listeners=[metrics],
+        )
+        def fails_once() -> str:
+            nonlocal calls
+            calls += 1
+            if calls == 1:
+                raise ValueError("fail")
+            return "ok"
+
+        fails_once()
+        samples = metrics.get_latencies("fails_once")["fails_once"]
+        assert len(samples) == 1
+        # one 0.05s retry wait (use 0.04 for Windows timer precision)
+        assert samples[0] >= 0.04
+
+    async def test_async_latency_covers_the_whole_call_with_retry_wait(self) -> None:
+        metrics = MetricsCollector()
+        calls = 0
+
+        @resilient(
+            retry=RetryConfig(max_attempts=2, delay=0.05, jitter=False),
+            listeners=[metrics],
+        )
+        async def fails_once() -> str:
+            nonlocal calls
+            calls += 1
+            if calls == 1:
+                raise ValueError("fail")
+            return "ok"
+
+        await fails_once()
+        samples = metrics.get_latencies("fails_once")["fails_once"]
+        assert len(samples) == 1
+        assert samples[0] >= 0.04
+
+    def test_nested_call_keeps_the_outer_latency(self) -> None:
+        metrics = MetricsCollector()
+
+        @resilient(listeners=[metrics])
+        def inner() -> str:
+            time.sleep(0.02)
+            return "inner"
+
+        @resilient(listeners=[metrics])
+        def outer() -> str:
+            time.sleep(0.08)
+            return inner()
+
+        outer()
+        latencies = metrics.get_latencies()
+        assert len(latencies["inner"]) == 1
+        assert len(latencies["outer"]) == 1
+        # The outer sample includes its own 0.08s before the inner call started. An
+        # inner call that overwrote the outer start would make the two samples equal.
+        # 0.03 leaves room for the 15.6 ms clock tick of Windows before Python 3.13.
+        assert latencies["outer"][0] - latencies["inner"][0] >= 0.03
+        assert _call_start.get() is None
+
+    async def test_nested_async_call_keeps_the_outer_latency(self) -> None:
+        metrics = MetricsCollector()
+
+        @resilient(listeners=[metrics])
+        async def inner() -> str:
+            await asyncio.sleep(0.02)
+            return "inner"
+
+        @resilient(listeners=[metrics])
+        async def outer() -> str:
+            await asyncio.sleep(0.08)
+            return await inner()
+
+        await outer()
+        latencies = metrics.get_latencies()
+        assert len(latencies["inner"]) == 1
+        assert len(latencies["outer"]) == 1
+        # An inner call that overwrote the outer start would make the two samples equal
+        # (0.03 leaves room for the 15.6 ms clock tick of Windows before Python 3.13)
+        assert latencies["outer"][0] - latencies["inner"][0] >= 0.03
+        assert _call_start.get() is None
+
+    def test_async_call_closed_from_another_context_does_not_raise(self) -> None:
+        """A pending task destroyed at exit has its coroutine closed in a foreign context."""
+        metrics = MetricsCollector()
+
+        @resilient(listeners=[metrics])
+        async def paused() -> None:
+            await _Pause()
+
+        coro = paused()
+        contextvars.copy_context().run(coro.send, None)  # runs up to the pause
+        coro.close()  # from this context, not the one the call started in
+        assert metrics.get_latencies("paused")["paused"] == []
+
+
+class _Pause:
+    """An awaitable that suspends the coroutine once."""
+
+    def __await__(self) -> Generator[None, None, None]:
+        yield
+
+
+class _RefusesReacquireBulkhead:
+    """Grants the slot at the start of a call and refuses it after the retry wait."""
+
+    def __init__(self) -> None:
+        self.acquires = 0
+
+    def acquire(self) -> bool:
+        self.acquires += 1
+        return self.acquires % 2 == 1
+
+    def release(self) -> None:
+        pass
+
+
+class TestMetricsCollectorNoPerCallState:
+    CALLS = 200
+
+    def _assert_no_per_call_state(self, metrics: MetricsCollector, name: str) -> dict[str, int]:
+        assert set(vars(metrics)) == {"_lock", "_counts", "_latencies"}
+        counts = metrics.get_counts(name)[name]
+        terminal = counts.get("success", 0) + counts.get("failure", 0)
+        assert len(metrics.get_latencies(name)[name]) == terminal
+        return counts
+
+    def test_retry_then_fallback(self) -> None:
+        metrics = MetricsCollector()
+
+        @resilient(
+            retry=RetryConfig(max_attempts=2, delay=0),
+            fallback=FallbackConfig(handler=lambda exc: "fallback"),
+            listeners=[metrics],
+        )
+        def down() -> str:
+            raise ValueError("down")
+
+        for _ in range(self.CALLS):
+            assert down() == "fallback"
+        counts = self._assert_no_per_call_state(metrics, "down")
+        assert counts["fallback_used"] == self.CALLS
+
+    def test_retry_on_result_exhaustion(self) -> None:
+        metrics = MetricsCollector()
+
+        @resilient(
+            retry=RetryConfig(max_attempts=2, delay=0, retry_on_result=lambda result: True),
+            listeners=[metrics],
+        )
+        def rejected() -> str:
+            return "bad"
+
+        for _ in range(self.CALLS):
+            assert rejected() == "bad"
+        counts = self._assert_no_per_call_state(metrics, "rejected")
+        assert counts["retry_exhausted"] == self.CALLS
+
+    def test_circuit_opening_mid_retry(self) -> None:
+        metrics = MetricsCollector()
+
+        @resilient(
+            retry=RetryConfig(max_attempts=3, delay=0),
+            circuit_breaker=CircuitBreakerConfig(failure_threshold=2, recovery_timeout=60.0),
+            listeners=[metrics],
+        )
+        def failing() -> str:
+            raise ValueError("down")
+
+        breaker = failing._executor._circuit_breaker  # type: ignore[attr-defined]
+        for _ in range(self.CALLS):
+            with pytest.raises(CircuitOpenError):
+                failing()
+            breaker.reset()
+        counts = self._assert_no_per_call_state(metrics, "failing")
+        assert counts["retry"] == 2 * self.CALLS
+
+    def test_total_timeout(self) -> None:
+        metrics = MetricsCollector()
+
+        @resilient(
+            retry=RetryConfig(max_attempts=5, delay=0.05, jitter=False),
+            timeout=TimeoutConfig(seconds=5.0, total_seconds=0.01),
+            listeners=[metrics],
+        )
+        def failing() -> str:
+            raise ValueError("down")
+
+        # The 0.05s retry wait never fits in the 0.01s budget: no sleep, a FAILURE each
+        for _ in range(self.CALLS):
+            with pytest.raises(ResilienceTimeoutError):
+                failing()
+        counts = self._assert_no_per_call_state(metrics, "failing")
+        assert counts["failure"] == self.CALLS
+
+    def test_bulkhead_full_on_reacquire(self) -> None:
+        metrics = MetricsCollector()
+
+        @resilient(
+            retry=RetryConfig(max_attempts=2, delay=0),
+            bulkhead=BulkheadConfig(max_concurrent=1),
+            listeners=[metrics],
+        )
+        def failing() -> str:
+            raise ValueError("down")
+
+        failing._executor._bulkhead = _RefusesReacquireBulkhead()  # type: ignore[attr-defined]
+        for _ in range(self.CALLS):
+            with pytest.raises(BulkheadFullError):
+                failing()
+        counts = self._assert_no_per_call_state(metrics, "failing")
+        assert counts["retry"] == self.CALLS

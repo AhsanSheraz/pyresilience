@@ -2,13 +2,16 @@
 
 from __future__ import annotations
 
+import asyncio
+import contextlib
 import threading
 import time
+from typing import Any, Callable, Generator
 
 import pytest
 
 import pyresilience._executor as _exec_mod
-from pyresilience import resilient
+from pyresilience import TimeoutConfig, resilient
 from pyresilience._executor import enable_in_flight_tracking, get_in_flight_count, shutdown
 
 
@@ -17,7 +20,6 @@ def _reset_shutdown_state() -> None:
     _exec_mod._shutting_down = False
     _exec_mod._tracking_enabled = False
     _exec_mod._in_flight_count = 0
-    _exec_mod._in_flight.set()
 
 
 class TestGetInFlightCount:
@@ -174,8 +176,182 @@ class TestShutdown:
         shutdown(wait=True, timeout=1.0)
         assert _exec_mod._tracking_enabled is True
 
-    def test_in_flight_event_cleared_during_call(self) -> None:
-        """The _in_flight event should be cleared while a call is active."""
+    def test_failing_call_is_not_left_in_flight(self) -> None:
+        enable_in_flight_tracking()
+
+        @resilient()
+        def boom() -> str:
+            raise ValueError("boom")
+
+        with pytest.raises(ValueError, match="boom"):
+            boom()
+        assert get_in_flight_count() == 0
+        assert shutdown(wait=True, timeout=1.0) is True
+
+    def test_shutdown_without_a_time_limit_waits_for_the_call(self) -> None:
+        started = threading.Event()
+        release = threading.Event()
+
+        @resilient()
+        def slow() -> str:
+            started.set()
+            release.wait(timeout=5.0)
+            return "done"
+
+        enable_in_flight_tracking()
+        worker = threading.Thread(target=slow, daemon=True)
+        worker.start()
+        assert started.wait(timeout=5.0)
+        outcome: list[bool] = []
+
+        def wait_without_limit() -> None:
+            outcome.append(shutdown(wait=True, timeout=None))  # type: ignore[arg-type]
+
+        # On its own thread, so that a shutdown() that never returns fails the test
+        waiter = threading.Thread(target=wait_without_limit, daemon=True)
+        waiter.start()
+        try:
+            waiter.join(timeout=0.1)
+            assert waiter.is_alive()  # the call still runs: shutdown() waits for it
+            release.set()
+            waiter.join(timeout=10.0)
+            assert outcome == [True]
+            assert get_in_flight_count() == 0
+        finally:
+            release.set()
+            worker.join(timeout=5.0)
+
+    def test_gap_between_two_calls_counts_as_drained(self) -> None:
+        stop = threading.Event()
+        first_started = threading.Event()
+
+        @resilient()
+        def brief() -> None:
+            first_started.set()
+            time.sleep(0.02)
+
+        def call_back_to_back() -> None:
+            while not stop.is_set():
+                brief()
+
+        enable_in_flight_tracking()
+        worker = threading.Thread(target=call_back_to_back, daemon=True)
+        worker.start()
+        assert first_started.wait(timeout=5.0)
+        outcome: list[bool] = []
+        waiter = threading.Thread(
+            target=lambda: outcome.append(shutdown(wait=True, timeout=5.0)), daemon=True
+        )
+        waiter.start()
+        try:
+            # After every call the count is back at 0 for a moment. That is enough, as it
+            # was when shutdown() waited on an event
+            waiter.join(timeout=2.0)
+            assert outcome == [True]
+        finally:
+            stop.set()
+            worker.join(timeout=5.0)
+            waiter.join(timeout=10.0)
+
+    @pytest.mark.parametrize("timeout", [0, -1.0, float("nan")])
+    def test_timeout_that_leaves_no_time_gives_up_at_once(self, timeout: float) -> None:
+        started = threading.Event()
+        release = threading.Event()
+
+        @resilient()
+        def blocking() -> None:
+            started.set()
+            release.wait(timeout=10.0)
+
+        assert shutdown(wait=True, timeout=timeout) is True  # nothing in flight: no wait
+        worker = threading.Thread(target=blocking, daemon=True)
+        worker.start()
+        assert started.wait(timeout=5.0)
+        outcome: list[bool] = []
+        # On its own thread, so that a shutdown() that waits fails the test
+        waiter = threading.Thread(
+            target=lambda: outcome.append(shutdown(wait=True, timeout=timeout)), daemon=True
+        )
+        waiter.start()
+        try:
+            waiter.join(timeout=2.0)
+            assert outcome == [False]
+        finally:
+            release.set()
+            worker.join(timeout=5.0)
+            waiter.join(timeout=5.0)
+
+    def test_shutdown_without_wait_does_not_wait_for_a_running_call(self) -> None:
+        started = threading.Event()
+        release = threading.Event()
+
+        @resilient()
+        def blocking() -> None:
+            started.set()
+            release.wait(timeout=10.0)
+
+        enable_in_flight_tracking()
+        worker = threading.Thread(target=blocking, daemon=True)
+        worker.start()
+        assert started.wait(timeout=5.0)
+        outcome: list[bool] = []
+        waiter = threading.Thread(
+            target=lambda: outcome.append(shutdown(wait=False, timeout=5.0)), daemon=True
+        )
+        waiter.start()
+        try:
+            waiter.join(timeout=2.0)
+            assert outcome == [True]
+            assert get_in_flight_count() == 1
+        finally:
+            release.set()
+            worker.join(timeout=5.0)
+            waiter.join(timeout=10.0)
+
+    def test_shutdown_closes_the_timeout_pool_of_a_sync_function(self) -> None:
+        @resilient(timeout=TimeoutConfig(seconds=5.0))
+        def timed() -> str:
+            return "ok"
+
+        assert timed() == "ok"
+        assert shutdown(wait=True, timeout=1.0) is True
+        with pytest.raises(RuntimeError, match="after shutdown"):
+            timed()
+
+    def test_call_started_before_tracking_is_not_counted_down(self) -> None:
+        started = [threading.Event(), threading.Event()]
+        release = [threading.Event(), threading.Event()]
+
+        @resilient()
+        def blocking(index: int) -> None:
+            started[index].set()
+            release[index].wait(timeout=10.0)
+
+        first = threading.Thread(target=blocking, args=(0,), daemon=True)
+        first.start()
+        assert started[0].wait(timeout=5.0)  # runs before tracking is on: not counted
+        enable_in_flight_tracking()
+        second = threading.Thread(target=blocking, args=(1,), daemon=True)
+        second.start()
+        try:
+            assert started[1].wait(timeout=5.0)
+            assert get_in_flight_count() == 1
+            release[0].set()
+            first.join(timeout=5.0)
+            assert get_in_flight_count() == 1  # the end of the first call is not counted
+        finally:
+            release[0].set()
+            release[1].set()
+            first.join(timeout=5.0)
+            second.join(timeout=5.0)
+        assert get_in_flight_count() == 0
+
+    def test_count_never_goes_below_zero(self) -> None:
+        enable_in_flight_tracking()
+        _exec_mod._track_call_end()  # an end without a start, as after a reset
+        assert get_in_flight_count() == 0
+
+    def test_call_is_counted_while_it_runs(self) -> None:
         enable_in_flight_tracking()
         barrier = threading.Event()
         release = threading.Event()
@@ -190,14 +366,12 @@ class TestShutdown:
         t.start()
 
         barrier.wait(timeout=5.0)
-        # Event should be cleared (not set) during call
-        assert not _exec_mod._in_flight.is_set()
+        assert get_in_flight_count() == 1
 
         release.set()
         t.join(timeout=5.0)
 
-        # Event should be set again after call
-        assert _exec_mod._in_flight.is_set()
+        assert get_in_flight_count() == 0
 
 
 class TestShutdownAsync:
@@ -217,3 +391,148 @@ class TestShutdownAsync:
             assert get_in_flight_count() == 0
         finally:
             _reset_shutdown_state()
+
+    async def test_failing_async_call_is_not_left_in_flight(self) -> None:
+        _reset_shutdown_state()
+        enable_in_flight_tracking()
+
+        try:
+
+            @resilient()
+            async def boom() -> str:
+                raise ValueError("boom")
+
+            with pytest.raises(ValueError, match="boom"):
+                await boom()
+            assert get_in_flight_count() == 0
+        finally:
+            _reset_shutdown_state()
+
+    async def test_async_call_started_before_tracking_is_not_counted_down(self) -> None:
+        _reset_shutdown_state()
+        try:
+            release = [asyncio.Event(), asyncio.Event()]
+
+            @resilient()
+            async def blocking(index: int) -> None:
+                await release[index].wait()
+
+            first = asyncio.ensure_future(blocking(0))
+            await asyncio.sleep(0)  # runs before tracking is on: not counted
+            enable_in_flight_tracking()
+            second = asyncio.ensure_future(blocking(1))
+            await asyncio.sleep(0)
+            assert get_in_flight_count() == 1
+            release[0].set()
+            await first
+            assert get_in_flight_count() == 1  # the end of the first call is not counted
+            release[1].set()
+            await second
+            assert get_in_flight_count() == 0
+        finally:
+            _reset_shutdown_state()
+
+
+class _Pause:
+    """An awaitable that suspends the coroutine once."""
+
+    def __await__(self) -> Generator[None, None, None]:
+        yield
+
+
+class _HookedLock:
+    """Wraps the tracking lock and runs a hook once, right after the lock was taken."""
+
+    def __init__(self, inner: Any, hook: Callable[[], None]) -> None:
+        self._inner = inner
+        self._hook: Any = hook
+
+    def __enter__(self) -> None:
+        self._inner.acquire()
+        hook, self._hook = self._hook, None
+        if hook is not None:
+            hook()
+
+    def __exit__(self, *exc_info: Any) -> None:
+        self._inner.release()
+
+
+class TestInFlightTrackingReentry:
+    """The garbage collector can finalize an abandoned call while the tracking code runs."""
+
+    def setup_method(self) -> None:
+        _reset_shutdown_state()
+
+    def teardown_method(self) -> None:
+        _reset_shutdown_state()
+
+    def test_abandoned_call_finalized_inside_the_tracking_lock_does_not_hang(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        holder: list[Any] = []
+        outcome: list[Any] = []
+        tracking_lock = _exec_mod._in_flight_lock
+
+        @resilient
+        async def parked() -> int:
+            await _Pause()
+            return 1
+
+        @resilient
+        def plain() -> int:
+            return 2
+
+        def scenario() -> None:
+            call = parked()
+            call.send(None)  # runs up to the pause: one call is in flight
+            holder.append(call)
+            del call
+            # The next tracked call takes the lock, and the parked call loses its last
+            # reference right then: its cleanup needs the same lock on this thread
+            monkeypatch.setattr(
+                _exec_mod, "_in_flight_lock", _HookedLock(tracking_lock, holder.clear)
+            )
+            outcome.append(plain())
+            outcome.append(get_in_flight_count())
+
+        enable_in_flight_tracking()
+        thread = threading.Thread(target=scenario, daemon=True)
+        thread.start()
+        thread.join(timeout=10)
+        try:
+            assert not thread.is_alive(), "the call waits for a lock its own thread holds"
+            assert outcome == [2, 0]
+        finally:
+            if thread.is_alive():
+                # Free the thread, or every later test that tracks calls waits for the lock
+                with contextlib.suppress(RuntimeError):
+                    tracking_lock.release()
+                thread.join(timeout=5)
+
+    def test_shutdown_sees_a_call_that_ends_while_it_waits(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        holder: list[Any] = []
+
+        @resilient
+        async def parked() -> int:
+            await _Pause()
+            return 1
+
+        enable_in_flight_tracking()
+        call = parked()
+        call.send(None)  # runs up to the pause: one call is in flight
+        holder.append(call)
+        del call
+        assert get_in_flight_count() == 1
+
+        real_sleep = time.sleep
+
+        def sleep_and_drop(seconds: float) -> None:
+            # While shutdown() waits, the parked call loses its last reference
+            holder.clear()
+            real_sleep(0)
+
+        monkeypatch.setattr(time, "sleep", sleep_and_drop)
+        assert shutdown(wait=True, timeout=5.0) is True
+        assert get_in_flight_count() == 0

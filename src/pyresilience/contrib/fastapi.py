@@ -27,7 +27,7 @@ Usage::
 
     @app.get("/charge")
     async def charge(resilience=Depends(payment_resilience)):
-        return await resilience.execute(payment_service.charge)
+        return await resilience.call(payment_service.charge)
 """
 
 from __future__ import annotations
@@ -47,11 +47,20 @@ class ResilientMiddleware:
     Args:
         app: The ASGI application.
         config: Resilience configuration to apply.
+
+    Raises:
+        ValueError: When *config* sets ``cache=`` or ``fallback=``.
     """
 
     def __init__(self, app: Any, config: Optional[ResilienceConfig] = None) -> None:
         self.app = app
         self.config = config or ResilienceConfig()
+        for name in ("cache", "fallback"):
+            if getattr(self.config, name) is not None:
+                raise ValueError(
+                    f"ResilientMiddleware does not support {name}=: it wraps the whole ASGI "
+                    "call, so a stored or fallback value cannot be sent as a response"
+                )
         self.executor = _AsyncExecutor(self.config)
 
     async def __call__(self, scope: dict[str, Any], receive: Any, send: Any) -> None:
@@ -110,7 +119,9 @@ class ResilientDependency:
 
     async def call(self, func: Callable[..., Any], *args: Any, **kwargs: Any) -> Any:
         """Execute a function with the configured resilience patterns."""
-        return await self._executor.execute(func, func.__name__, *args, **kwargs)
+        # A callable object or a functools.partial has no __name__
+        name = getattr(func, "__name__", type(func).__name__)
+        return await self._executor.execute(func, name, *args, **kwargs)
 
     async def __call__(self) -> ResilientDependency:
         """FastAPI dependency protocol — returns self."""

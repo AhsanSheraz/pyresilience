@@ -8,7 +8,9 @@ from pyresilience import (
     CacheConfig,
     EventType,
     FallbackConfig,
+    ResilienceConfig,
     ResilienceEvent,
+    ResilienceRegistry,
     resilient,
 )
 
@@ -271,3 +273,60 @@ class TestCacheDuringCooldownAsync:
 
         assert await primary("new") == "handled"
         assert _types(events) == [EventType.CACHE_MISS, EventType.FALLBACK_USED]
+
+
+def _shared_registry(backup: Backup) -> ResilienceRegistry:
+    """A registry whose name "llm" has a cache and a fallback with a cooldown."""
+    registry = ResilienceRegistry()
+    registry.register(
+        "llm",
+        ResilienceConfig(
+            cache=CacheConfig(),
+            fallback=FallbackConfig(alternatives=[backup], **COOLDOWN),
+        ),
+    )
+    return registry
+
+
+class TestCacheDuringCooldownPerFunctionSync:
+    def test_cooldown_does_not_serve_the_cached_result_of_another_function(self) -> None:
+        backup = Backup()
+        registry = _shared_registry(backup)
+
+        @registry.decorator("llm")
+        def primary(prompt: str) -> str:
+            if prompt == "bad":
+                raise ConnectionError("primary is down")
+            return f"primary: {prompt}"
+
+        @registry.decorator("llm")
+        def other(prompt: str) -> str:
+            return f"other: {prompt}"
+
+        assert primary("good") == "primary: good"
+        assert primary("bad") == "backup: bad"  # the cooldown starts here
+        assert other("good") == "backup: good"  # not what primary("good") cached
+        assert primary("good") == "primary: good"  # its own entry is still served
+        assert backup.calls == 2
+
+
+class TestCacheDuringCooldownPerFunctionAsync:
+    async def test_cooldown_does_not_serve_the_cached_result_of_another_function(self) -> None:
+        backup = Backup()
+        registry = _shared_registry(backup)
+
+        @registry.decorator("llm")
+        async def primary(prompt: str) -> str:
+            if prompt == "bad":
+                raise ConnectionError("primary is down")
+            return f"primary: {prompt}"
+
+        @registry.decorator("llm")
+        async def other(prompt: str) -> str:
+            return f"other: {prompt}"
+
+        assert await primary("good") == "primary: good"
+        assert await primary("bad") == "backup: bad"  # the cooldown starts here
+        assert await other("good") == "backup: good"  # not what primary("good") cached
+        assert await primary("good") == "primary: good"  # its own entry is still served
+        assert backup.calls == 2

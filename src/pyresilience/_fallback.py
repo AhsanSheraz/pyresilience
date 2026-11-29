@@ -34,13 +34,16 @@ def _apply_fallback(fallback_cfg: FallbackConfig, exc: BaseException) -> Any:
 async def _apply_fallback_async(fallback_cfg: FallbackConfig, exc: BaseException) -> Any:
     """Apply fallback handler with async support.
 
-    If the handler is an async function, awaits it. Otherwise, calls it synchronously.
+    Calls the handler and awaits what it returns when that is awaitable. This
+    covers an async function, a sync function that returns a coroutine and an
+    object with an async ``__call__``.
     """
     handler = fallback_cfg.handler
     if callable(handler):
-        if inspect.iscoroutinefunction(handler):
-            return await handler(exc)
-        return handler(exc)
+        result = handler(exc)
+        if inspect.isawaitable(result):
+            return await result
+        return result
     return handler
 
 

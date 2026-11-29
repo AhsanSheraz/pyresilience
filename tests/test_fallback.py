@@ -99,6 +99,48 @@ class TestAsyncFallbackHandler:
 
         assert await fails() == "sync_fallback"
 
+    async def test_sync_handler_returning_a_coroutine_is_awaited(self) -> None:
+        """A sync handler may pass the work on to an async function."""
+
+        async def backup() -> str:
+            return "from backup"
+
+        @resilient(fallback=FallbackConfig(handler=lambda exc: backup()))
+        async def fails() -> str:
+            raise ValueError("boom")
+
+        assert await fails() == "from backup"
+
+    async def test_object_with_async_call_is_awaited(self) -> None:
+        class Handler:
+            async def __call__(self, exc: BaseException) -> str:
+                return f"object caught: {exc}"
+
+        @resilient(fallback=FallbackConfig(handler=Handler()))
+        async def fails() -> str:
+            raise ValueError("boom")
+
+        assert await fails() == "object caught: boom"
+
+    async def test_cooldown_handler_returning_a_coroutine_is_awaited(self) -> None:
+        """The handler of the cooldown (router) path is awaited the same way."""
+
+        async def backup() -> str:
+            return "from backup"
+
+        @resilient(fallback=FallbackConfig(handler=lambda exc: backup(), cooldown=1.0))
+        async def fails() -> str:
+            raise ValueError("boom")
+
+        assert await fails() == "from backup"
+
+    async def test_cooldown_handler_returning_a_plain_value(self) -> None:
+        @resilient(fallback=FallbackConfig(handler=lambda exc: f"plain: {exc}", cooldown=1.0))
+        async def fails() -> str:
+            raise ValueError("boom")
+
+        assert await fails() == "plain: boom"
+
 
 class TestFallbackAsync:
     @pytest.mark.asyncio
