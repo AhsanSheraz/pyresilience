@@ -21,7 +21,8 @@ The main decorator that applies resilience patterns.
 )
 ```
 
-Can also be used bare: `@resilient` applies default retry (3 attempts).
+Bare `@resilient` does not enable any resilience patterns. Use
+`@resilient(retry=RetryConfig())` to enable retry with default settings.
 
 ## Configuration Classes
 

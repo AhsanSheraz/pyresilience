@@ -176,6 +176,19 @@ class TestBareDecorator:
             fails()
         assert call_count == 1
 
+    async def test_bare_async_decorator_no_retry(self) -> None:
+        call_count = 0
+
+        @resilient
+        async def fails() -> str:
+            nonlocal call_count
+            call_count += 1
+            raise ValueError("no retry")
+
+        with pytest.raises(ValueError, match="no retry"):
+            await fails()
+        assert call_count == 1
+
 
 class TestMaxDelayCap:
     def test_max_delay_caps_computed_delay(self) -> None:

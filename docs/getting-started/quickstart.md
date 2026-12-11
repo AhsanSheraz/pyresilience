@@ -6,14 +6,16 @@ The simplest usage — add retry with default settings:
 
 ```python
 import requests
-from pyresilience import resilient
+from pyresilience import RetryConfig, resilient
 
-@resilient
+@resilient(retry=RetryConfig())
 def fetch_data():
     return requests.get("https://api.example.com/data").json()
 ```
 
-When used without arguments, `@resilient` applies default retry (3 attempts, 1s delay, exponential backoff with jitter).
+`RetryConfig()` allows up to three attempts total, with an initial delay of
+one second and exponential backoff with jitter. Bare `@resilient` does not
+enable any resilience patterns.
 
 ## Configuring Patterns
 
