@@ -47,9 +47,14 @@ class ResilienceRegistry:
         self._default_config: Optional[ResilienceConfig] = None
 
     def set_default(self, config: ResilienceConfig) -> None:
-        """Set a default config used when a name is not registered."""
+        """Set the default for future decorations of unregistered names."""
         with self._lock:
+            if self._default_config is config:
+                return
             self._default_config = config
+            for name in tuple(self._parts):
+                if name not in self._configs:
+                    self._drop(name)
 
     def register(self, name: str, config: ResilienceConfig) -> None:
         """Register a named resilience configuration."""

@@ -76,6 +76,42 @@ class TestResilienceRegistry:
 
 
 class TestRegistryDecorator:
+    async def test_replacing_default_config_affects_new_decorations(self) -> None:
+        registry = ResilienceRegistry()
+        registry.set_default(ResilienceConfig())
+        registry.register("explicit", ResilienceConfig())
+        registry.decorator("explicit")(lambda: "explicit")
+        explicit_executor = registry.get_executor("explicit")
+        attempts = 0
+
+        def load() -> str:
+            nonlocal attempts
+            attempts += 1
+            if attempts == 1:
+                raise RuntimeError("try again")
+            return "ok"
+
+        async def load_async() -> str:
+            return load()
+
+        existing_sync = registry.decorator("default")(load)
+        existing_async = registry.decorator("default")(load_async)
+        registry.set_default(
+            ResilienceConfig(retry=RetryConfig(max_attempts=2, delay=0, jitter=False))
+        )
+
+        assert registry.decorator("default")(load)() == "ok"
+        attempts = 0
+        assert await registry.decorator("default")(load_async)() == "ok"
+        assert registry.get_executor("explicit") is explicit_executor
+
+        attempts = 0
+        with pytest.raises(RuntimeError, match="try again"):
+            existing_sync()
+        attempts = 0
+        with pytest.raises(RuntimeError, match="try again"):
+            await existing_async()
+
     def test_sync_decorator(self) -> None:
         registry = ResilienceRegistry()
         registry.register("api", ResilienceConfig(retry=RetryConfig(max_attempts=1)))
