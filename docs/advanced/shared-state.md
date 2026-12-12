@@ -3,7 +3,7 @@ title: "Distributed Circuit Breaker and Rate Limit with Redis"
 description: "Share one circuit breaker, rate limit and retry budget across Python processes and replicas through Redis, so the whole fleet acts as one. pyresilience 0.5.0+."
 ---
 
-# Shared State Across Processes (Redis)
+# Distributed Circuit Breaker and Rate Limits with Redis { #shared-state-across-processes-redis }
 
 pyresilience 0.5.0 and later can share a circuit breaker, rate limits and a retry budget across processes through Redis: a distributed circuit breaker and rate limiter for Python. By default every process keeps its own circuit breaker, rate limits and retry budget. That is correct for one process and wrong for a fleet: with five replicas, a limit of 100 calls per minute becomes 500, and a circuit breaker with `failure_threshold=5` can take 25 failures, five on each replica, before all of them are open.
 

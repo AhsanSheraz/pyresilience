@@ -1,9 +1,9 @@
 ---
 title: "Bulkhead Pattern in Python: Limit Concurrent Calls"
-description: "Limit how many calls to a Python function run at once with the bulkhead pattern: reject or wait when every slot is busy, for threads and asyncio alike."
+description: "Limit concurrent calls in Python with the bulkhead pattern: a semaphore-like decorator that rejects or waits when every slot is busy, for threads and asyncio."
 ---
 
-# Bulkhead: Limit Concurrent Calls
+# Bulkhead Pattern in Python: Limit Concurrent Calls { #bulkhead-limit-concurrent-calls }
 
 pyresilience implements the bulkhead pattern in Python as a decorator for sync and asyncio functions: `@resilient(bulkhead=BulkheadConfig(max_concurrent=...))`. The bulkhead pattern limits the number of concurrent executions to prevent resource exhaustion. Named after the compartments in a ship's hull that prevent a single breach from sinking the entire vessel.
 
@@ -22,6 +22,45 @@ Request 4 ────────> REJECTED (BulkheadFullError)
 ```
 
 This prevents a single slow dependency from consuming all available threads/connections in your application.
+
+### Bulkhead vs Semaphore
+
+A plain `threading.Semaphore` or `asyncio.Semaphore` also limits concurrent calls. In `with sem:` or `async with sem:`, a caller with no free slot waits as long as it takes. A semaphore is enough when callers may wait without a time limit and you need no events or fallback.
+
+`BulkheadConfig(max_concurrent=...)` sets the same slot count and adds:
+
+- **Fail fast or wait briefly.** With the default `max_wait=0.0`, a call that finds every slot busy raises `BulkheadFullError` at once. A positive `max_wait` lets the call wait up to that many seconds for a slot.
+- **Threads and asyncio.** The bulkhead limits a `def` function across threads and an `async def` function across tasks. Each decorated function has its own slots. A [registry](../advanced/registry.md#shared-state) can share them between functions. A plain `asyncio.Semaphore` stays tied to one event loop. The async bulkhead rebuilds its semaphore when the loop changes ([Async Loop Safety](#async-loop-safety)).
+- **Events and fallback.** When the bulkhead rejects a new call, listeners receive `EventType.BULKHEAD_REJECTED`. With a `FallbackConfig`, the call can return a fallback value instead of raising.
+- **A fixed place before retry and timeout.** The bulkhead runs after the cache, circuit breaker and rate limiter ([Execution Order](../advanced/combining.md#execution-order)). A call frees its slot during each retry wait and takes a slot again before the next attempt. If none is free in time, it raises `BulkheadFullError`. The timeout clock starts only once the call holds a slot.
+
+Below, a semaphore and the bulkhead decorator each allow two calls at once. The semaphore makes the third call wait. The bulkhead rejects it at once:
+
+```python
+import asyncio
+from pyresilience import resilient, BulkheadConfig
+
+async def fetch_with_semaphore(sem: asyncio.Semaphore, page: int) -> str:
+    async with sem:
+        await asyncio.sleep(0.1)  # stands in for a slow network call
+        return f"page {page}"
+
+@resilient(bulkhead=BulkheadConfig(max_concurrent=2))
+async def fetch_with_bulkhead(page: int) -> str:
+    await asyncio.sleep(0.1)  # stands in for a slow network call
+    return f"page {page}"
+
+async def main() -> None:
+    sem = asyncio.Semaphore(2)  # create it inside the loop that uses it
+    semaphore_calls = [fetch_with_semaphore(sem, p) for p in range(3)]
+    print(await asyncio.gather(*semaphore_calls))
+    # ['page 0', 'page 1', 'page 2']
+    bulkhead_calls = [fetch_with_bulkhead(p) for p in range(3)]
+    print(await asyncio.gather(*bulkhead_calls, return_exceptions=True))
+    # ['page 0', 'page 1', BulkheadFullError('Bulkhead full')]
+
+asyncio.run(main())
+```
 
 ## Configuration
 

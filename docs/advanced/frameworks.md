@@ -3,7 +3,7 @@ title: "FastAPI, Django and Flask Circuit Breaker and Retry"
 description: "Add retry, circuit breaker and timeout to FastAPI, Django and Flask with pyresilience: a FastAPI dependency, ASGI and Django middleware, and route decorators."
 ---
 
-# FastAPI, Django and Flask Integrations
+# FastAPI, Django and Flask Circuit Breaker and Retry { #fastapi-django-and-flask-integrations }
 
 pyresilience adds retry, circuit breaker and timeout to FastAPI, Django and Flask apps through built-in integrations: a FastAPI dependency and ASGI middleware, Django middleware and a view decorator, and a Flask extension and route decorator.
 
@@ -161,6 +161,54 @@ def payment_view(request):
 ```
 
 `resilient_view` has no method rule. It retries every request that reaches the view, whatever its method, so use `retry=` only on views that are safe to run more than once.
+
+### Retry External API Calls
+
+Put `@resilient` on the function that calls the external API, not on the Django view. A retry then repeats only the API request, not the whole view. Retry only requests that are safe to repeat, such as the GET below.
+
+```python
+import requests
+from django.http import JsonResponse
+from pyresilience import (
+    CircuitBreakerConfig,
+    CircuitOpenError,
+    RetryConfig,
+    TimeoutConfig,
+    resilient,
+)
+
+
+@resilient(
+    retry=RetryConfig(
+        max_attempts=3,
+        retry_on=(requests.ConnectionError, requests.Timeout, TimeoutError),
+    ),
+    timeout=TimeoutConfig(seconds=5),
+    circuit_breaker=CircuitBreakerConfig(failure_threshold=5),
+)
+def fetch_rates() -> dict:
+    response = requests.get("https://rates.example.com/latest", timeout=3)
+    response.raise_for_status()
+    return response.json()
+
+
+def rates_view(request):
+    try:
+        rates = fetch_rates()
+    except CircuitOpenError:
+        return JsonResponse({"detail": "Rates service unavailable"}, status=503)
+    except (requests.RequestException, TimeoutError):
+        return JsonResponse({"detail": "Rates service failed"}, status=502)
+    return JsonResponse(rates)
+```
+
+- `retry_on` limits retries to connection errors and timeouts. `TimeoutError` covers `ResilienceTimeoutError`, which pyresilience raises when an attempt takes longer than 5 seconds.
+- A 4xx or 5xx response makes `raise_for_status()` raise `requests.HTTPError`. That error is not retried, and the view answers 502. It still counts toward `failure_threshold`. To retry 429 and 503 responses, see [Retry HTTP 429](../guides/retry-http-429.md).
+- Each attempt runs on a thread of the function's own timeout pool. pyresilience cannot interrupt that thread while it waits in a socket read, so give `requests.get()` its own `timeout=` too. The worst case for one call is about 18 seconds: three attempts of 5 seconds and two retry waits of at most 1 and 2 seconds.
+- When the retries run out, `fetch_rates()` raises the last error as it is: a `requests` exception or `ResilienceTimeoutError`. The view answers 502.
+- While the circuit is open, `fetch_rates()` raises `CircuitOpenError` and sends no request. The view answers 503. Every failed attempt counts toward `failure_threshold`, so the circuit can open between the attempts of one call. The view then answers 503, not 502.
+
+For an async view, decorate an async function that uses an async client, such as `httpx.AsyncClient`. Its timeout then uses `asyncio.wait_for`, not a thread.
 
 ## Flask
 
