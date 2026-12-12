@@ -1,0 +1,57 @@
+# pyresilience
+
+> pyresilience — Python's Resilience4j: retry, circuit breaker, timeout, fallback, bulkhead, rate limiter and cache in one decorator for sync and async code; zero dependencies.
+
+Install it with `pip install pyresilience`. It supports Python 3.9 and later and has no runtime dependencies. This index describes release 0.5.1. The `@resilient(...)` decorator takes one config object per pattern (`RetryConfig`, `TimeoutConfig`, `CircuitBreakerConfig`, `FallbackConfig`, `BulkheadConfig`, `RateLimiterConfig`, `CacheConfig`) and works on both `def` and `async def` functions.
+
+Bare `@resilient` with no arguments has been a passthrough since 0.2.0: it enables no pattern, so pass `retry=RetryConfig(...)` to get retries. `RetryConfig.max_attempts` (default 3) counts the first call, so `max_attempts=3` means one call and up to two retries. The other retry defaults are `delay=1.0`, `backoff_factor=2.0`, `max_delay=60.0`, `jitter=True` and `retry_on=(Exception,)`.
+
+The pipeline order is a public contract: cache, circuit breaker, rate limiter, bulkhead, retry(timeout(fn)), then fallback. By default a timeout applies to each attempt, and every failed attempt counts toward the circuit breaker. `retry_on_status()` and `retry_after_delay()` for HTTP 429 and `Retry-After` need 0.4.0 or later. Token-aware LLM rate limits, `rate_limit_feedback()`, fallback to other providers with a cooldown, `TimeoutConfig.total_seconds` and shared state across processes need 0.5.0 or later.
+
+Pages under https://pyresilience.readthedocs.io/en/latest/ are also served as Markdown when they are requested with the header `Accept: text/markdown`.
+
+## Docs
+
+- [Installation](https://pyresilience.readthedocs.io/en/latest/getting-started/installation/): pip, uv and poetry, and the optional `fast` extra (uvloop, orjson).
+- [Quick Start](https://pyresilience.readthedocs.io/en/latest/getting-started/quickstart/): a first resilient function, async functions and presets.
+- [Resilience4j for Python](https://pyresilience.readthedocs.io/en/latest/getting-started/resilience4j-python/): how Resilience4j modules and settings map to pyresilience.
+- [Comparison](https://pyresilience.readthedocs.io/en/latest/getting-started/comparison/): features and benchmarks next to tenacity, backoff, pybreaker and stamina.
+- [Retry](https://pyresilience.readthedocs.io/en/latest/core/retry/): backoff and jitter, `retry_on`, `retry_on_result`, `ignore_on`, `delay_func` and the retry budget.
+- [Circuit Breaker](https://pyresilience.readthedocs.io/en/latest/core/circuitbreaker/): consecutive-count and sliding-window modes, slow calls, `ignore_on`, manual control and metrics.
+- [Timeout](https://pyresilience.readthedocs.io/en/latest/core/timelimiter/): per-attempt limit, overall deadline, stream idle timeout, and how sync timeouts use worker threads.
+- [Fallback](https://pyresilience.readthedocs.io/en/latest/core/fallback/): static value or handler, alternatives called with the same arguments, and a cooldown for a target that keeps failing.
+- [Bulkhead](https://pyresilience.readthedocs.io/en/latest/core/bulkhead/): limit concurrent calls, with an optional wait for a free slot.
+- [Rate Limiter](https://pyresilience.readthedocs.io/en/latest/core/ratelimiter/): token bucket, several limits at once, weighted calls, token limits for LLM APIs and server feedback.
+- [Cache](https://pyresilience.readthedocs.io/en/latest/core/cache/): LRU result cache with TTL and stampede protection.
+- [Combining Patterns](https://pyresilience.readthedocs.io/en/latest/advanced/combining/): execution order and how the patterns interact.
+- [Presets](https://pyresilience.readthedocs.io/en/latest/advanced/presets/): `http_policy`, `db_policy`, `queue_policy`, `strict_policy` and `llm_policy`.
+- [HTTP & LLM Helpers](https://pyresilience.readthedocs.io/en/latest/advanced/http/): `retry_on_status`, `retry_after_delay` and `rate_limit_feedback`.
+- [Registry](https://pyresilience.readthedocs.io/en/latest/advanced/registry/): named policies; functions registered under one name share one circuit breaker, rate limit and retry budget.
+- [Shared State](https://pyresilience.readthedocs.io/en/latest/advanced/shared-state/): one circuit breaker, rate limit and retry budget across processes through `RedisBackend` or your own backend; `InMemoryBackend` shares within one process and in tests.
+- [Observability](https://pyresilience.readthedocs.io/en/latest/advanced/observability/): events and listeners, JSON logs, metrics, OpenTelemetry, Prometheus and health checks.
+- [Framework Integrations](https://pyresilience.readthedocs.io/en/latest/advanced/frameworks/): FastAPI, Django and Flask.
+
+## Guides
+
+- [Retry HTTP 429 with Retry-After in Python](https://pyresilience.readthedocs.io/en/latest/guides/retry-http-429/): honor `Retry-After` with a capped wait for requests, httpx, aiohttp and the OpenAI and Anthropic SDKs.
+- [OpenAI and Anthropic rate limits in Python](https://pyresilience.readthedocs.io/en/latest/guides/llm-rate-limits/): requests- and tokens-per-minute limits, rate-limit headers, limits shared across workers and fallback to another provider.
+- [FAQ](https://pyresilience.readthedocs.io/en/latest/faq/): short answers with code about retries, circuit breakers, timeouts and rate limits.
+
+## Migration
+
+- [From tenacity](https://pyresilience.readthedocs.io/en/latest/migration/from-tenacity/): map tenacity's stop, wait and retry options to `RetryConfig`, and what has no equivalent.
+- [From backoff](https://pyresilience.readthedocs.io/en/latest/migration/from-backoff/): map `on_exception`, `on_predicate`, `expo`, `max_tries`, `max_time` and the handlers.
+- [From pybreaker](https://pyresilience.readthedocs.io/en/latest/migration/from-pybreaker/): map pybreaker and circuitbreaker options to `CircuitBreakerConfig`, including Redis-backed state.
+
+## API
+
+- [API Reference](https://pyresilience.readthedocs.io/en/latest/api/): every config class with its parameters and defaults, the registry, shared state, lifecycle functions, presets, contrib helpers, events and exceptions.
+
+## Optional
+
+- [Full documentation in one file](https://pyresilience.readthedocs.io/llms-full.txt): every documentation page in navigation order, as Markdown.
+- [Performance](https://pyresilience.readthedocs.io/en/latest/advanced/performance/): overhead benchmarks and how they were measured.
+- [Changelog](https://pyresilience.readthedocs.io/en/latest/changelog/): release history, including which version added each feature.
+- [Examples](https://github.com/AhsanSheraz/pyresilience/tree/main/examples): runnable scripts, among them LLM rate limits, fallback with cooldown and shared state.
+- [Source code](https://github.com/AhsanSheraz/pyresilience): the GitHub repository and issue tracker.
+- [PyPI](https://pypi.org/project/pyresilience/): releases and package metadata.
