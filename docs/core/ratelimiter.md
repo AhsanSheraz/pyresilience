@@ -172,6 +172,9 @@ from pyresilience import resilient, RateLimit, RateLimiterConfig
 def call_api() -> dict: ...
 ```
 
+!!! warning "`limits` adds to the primary limit"
+    `max_calls` per `period` always applies, and it defaults to 10 calls per second. `RateLimiterConfig(limits=[RateLimit(max_units=100, period=1.0)])` therefore still allows only 10 calls per second. Set `max_calls` and `period` to your real request limit, as in the example above.
+
 ### Weighted Calls
 
 Not every call costs the same. `cost` receives the call's arguments and returns its weight:
