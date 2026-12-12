@@ -1,9 +1,9 @@
 ---
-title: "Python Retry Decorator: Exponential Backoff and Jitter"
+title: "Python Retry Decorator: Exponential Backoff (sync, asyncio)"
 description: "Retry failing Python calls with a decorator: exponential backoff and jitter, retry on exceptions or return values, Retry-After delays and a shared retry budget."
 ---
 
-# Retry with Exponential Backoff and Jitter
+# Python Retry Decorator with Exponential Backoff and Jitter { #retry-with-exponential-backoff-and-jitter }
 
 pyresilience provides a Python retry decorator for sync and asyncio functions: `@resilient(retry=RetryConfig(...))`. The retry pattern automatically retries a failed operation with configurable delays, backoff strategies, and jitter. This handles transient failures like network blips and temporary service unavailability.
 
@@ -64,6 +64,35 @@ from pyresilience import resilient, RetryConfig
 def fetch_data():
     return requests.get("https://api.example.com/data").json()
 ```
+
+### Retry an Async Function (asyncio)
+
+The retry decorator also works on an `async def`. Decorate the function and `await` each call as usual. Between attempts, pyresilience waits with `await asyncio.sleep()`, so the event loop keeps running other tasks. A decorated plain `def` waits with `time.sleep()` instead. Called from a coroutine, it blocks the event loop during the wait.
+
+```python
+import asyncio
+import httpx
+from pyresilience import resilient, RetryConfig
+
+@resilient(retry=RetryConfig(
+    max_attempts=3,
+    delay=0.5,
+    retry_on=(httpx.TransportError,),  # connection errors and timeouts
+))
+async def get_user(client: httpx.AsyncClient, user_id: int) -> httpx.Response:
+    return await client.get(f"https://api.example.com/users/{user_id}")
+
+async def main() -> None:
+    async with httpx.AsyncClient(timeout=10.0) as client:
+        responses = await asyncio.gather(get_user(client, 1), get_user(client, 2))
+        for response in responses:
+            response.raise_for_status()
+            print(response.json())
+
+asyncio.run(main())
+```
+
+While one call waits to retry, the other call keeps running.
 
 ### Custom Exception Types
 
@@ -146,6 +175,36 @@ def poll_queue() -> list:
     return queue.receive_messages()
 ```
 
+### Retry httpx Requests with Exponential Backoff
+
+httpx raises an exception when a request gets no response, for example after a refused connection or a timeout. It returns a response for every HTTP status, including 5xx server errors. To retry both with exponential backoff, list the exceptions in `retry_on` and match the status codes with `retry_on_result`:
+
+```python
+import httpx
+from pyresilience import resilient, RetryConfig
+from pyresilience.contrib.http import retry_on_status
+
+client = httpx.Client(timeout=10.0)
+
+@resilient(retry=RetryConfig(
+    max_attempts=4,  # 1 call + up to 3 retries
+    delay=0.5,  # waits of 0.5s, 1s, 2s before jitter
+    backoff_factor=2.0,
+    retry_on=(httpx.TransportError,),  # connection errors and timeouts
+    retry_on_result=retry_on_status(500, 502, 503, 504),  # server errors
+))
+def get_user(user_id: int) -> httpx.Response:
+    return client.get(f"https://api.example.com/users/{user_id}")
+
+response = get_user(42)
+response.raise_for_status()  # HTTPStatusError unless the status is 2xx
+print(response.json())
+```
+
+`httpx.TransportError` is the parent class of httpx's network and timeout errors, such as `httpx.ConnectError` and `httpx.ReadTimeout`. `retry_on_status()` reads `response.status_code` and matches only the codes you list. Retries caused by an exception and by a response count toward the same `max_attempts` and follow the same backoff. If the last attempt still gets a listed status, such as 503, the function returns that response. If the last attempt raises, the exception propagates. Call `raise_for_status()` outside the decorated function: an `httpx.HTTPStatusError` raised inside it is not a `TransportError`, so it is not retried.
+
+Retry like this only requests that are safe to repeat, such as GET. For `httpx.AsyncClient`, put the same `RetryConfig` on an `async def`, as in [Retry an Async Function](#retry-an-async-function-asyncio). For 429 Too Many Requests and the `Retry-After` header, see [Retry HTTP 429 with Retry-After](../guides/retry-http-429.md).
+
 ### Never Retry Certain Exceptions (`ignore_on`)
 
 Some failures are terminal — invalid credentials, exhausted quotas, malformed requests. Retrying
@@ -227,9 +286,9 @@ def on_event(event):
         print(f"All retries exhausted for {event.function_name}: {event.error}")
 ```
 
-## Retry Budget
+## Retry Budget: Prevent Retry Storms { #retry-budget }
 
-A retry budget caps the number of retries, so that a widespread outage does not turn into a retry storm. It is a token bucket: each retry takes one token, the first call takes none, and tokens refill at `refill_rate` per second.
+In a retry storm, many callers of a struggling service retry their failed calls at once, and the extra load keeps the service from recovering. A retry budget caps the number of retries, so that a widespread outage does not turn into a retry storm. It is a token bucket: each retry takes one token, the first call takes none, and tokens refill at `refill_rate` per second.
 
 `@resilient(retry=..., retry_budget=RetryBudgetConfig(...))` gives that one function its own budget. To share a budget between functions, register them under one [registry](../advanced/registry.md) name:
 

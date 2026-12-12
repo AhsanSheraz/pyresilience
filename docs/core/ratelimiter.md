@@ -3,7 +3,7 @@ title: "Python Rate Limiter Decorator (Token Bucket)"
 description: "Rate limit Python calls with a token bucket decorator: calls per second or minute, weighted costs, LLM tokens per minute and the server's Retry-After headers."
 ---
 
-# Rate Limiter (Token Bucket)
+# Python Rate Limiter Decorator (Token Bucket) { #rate-limiter-token-bucket }
 
 pyresilience provides a Python rate limiter decorator for sync and asyncio functions: `@resilient(rate_limiter=RateLimiterConfig(...))`. The rate limiter pattern controls the rate of calls to a function using a token bucket algorithm. Unlike the bulkhead (which limits concurrent calls), the rate limiter limits calls per time period.
 

@@ -1,9 +1,9 @@
 ---
-title: "Fallback in Python: Defaults and Provider Failover"
-description: "Return a default value or fail over to another provider when a Python call fails: alternatives run in order, and a cooldown skips a provider that is down."
+title: "Python Fallback Decorator: Defaults and Provider Failover"
+description: "A Python fallback decorator: return a default value or fail over to another provider when a call fails; a cooldown skips a provider that is down."
 ---
 
-# Fallback and Provider Failover
+# Fallback Decorator and Provider Failover { #fallback-and-provider-failover }
 
 pyresilience adds fallback to Python functions, sync and asyncio, with `@resilient(fallback=FallbackConfig(...))`. The fallback pattern decides what a caller gets when the protected call cannot succeed: a default value, the answer of another provider, or the original error. Alternatives (provider failover) and cooldown require pyresilience 0.5.0 or later.
 

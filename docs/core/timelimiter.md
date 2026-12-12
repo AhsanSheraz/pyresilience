@@ -3,7 +3,7 @@ title: "Python Timeout Decorator for Sync and Async Calls"
 description: "Add a timeout to any Python function, sync or asyncio: a per-attempt limit, an overall deadline across retries and an idle timeout for streamed responses."
 ---
 
-# Timeout (TimeLimiter)
+# Python Timeout Decorator (TimeLimiter) { #timeout-timelimiter }
 
 pyresilience provides a Python timeout decorator for sync and asyncio functions: `@resilient(timeout=TimeoutConfig(seconds=...))`. The time limiter pattern enforces a maximum execution time for each call. If the call exceeds the timeout, `ResilienceTimeoutError` (a subclass of the built-in `TimeoutError`) is raised and the call is cancelled (best effort for sync functions, see below).
 

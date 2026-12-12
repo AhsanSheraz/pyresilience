@@ -3,7 +3,7 @@ title: "Circuit Breaker in Python (sync and asyncio)"
 description: "A Python circuit breaker decorator for sync and asyncio code: open on consecutive failures or a failure rate, detect slow calls and recover through half-open."
 ---
 
-# Circuit Breaker
+# Circuit Breaker in Python { #circuit-breaker }
 
 pyresilience provides a Python circuit breaker decorator for sync and asyncio functions: `@resilient(circuit_breaker=CircuitBreakerConfig(...))`. The circuit breaker pattern prevents an application from repeatedly trying to execute an operation that is likely to fail. It allows the system to recover by temporarily blocking calls to a failing service.
 
