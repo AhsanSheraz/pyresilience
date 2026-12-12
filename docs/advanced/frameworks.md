@@ -1,6 +1,11 @@
-# Framework Integrations
+---
+title: "FastAPI, Django and Flask Circuit Breaker and Retry"
+description: "Add retry, circuit breaker and timeout to FastAPI, Django and Flask with pyresilience: a FastAPI dependency, ASGI and Django middleware, and route decorators."
+---
 
-pyresilience provides built-in integrations for the most popular Python web frameworks.
+# FastAPI, Django and Flask Integrations
+
+pyresilience adds retry, circuit breaker and timeout to FastAPI, Django and Flask apps through built-in integrations: a FastAPI dependency and ASGI middleware, Django middleware and a view decorator, and a Flask extension and route decorator.
 
 ## FastAPI
 
@@ -36,6 +41,8 @@ async def refund(
     return await resilience.call(payment_service.refund, amount)
 ```
 
+`resilience.call()` awaits the function it runs, so pass an async function. A sync function raises `TypeError` when its result is awaited.
+
 ### ASGI Middleware
 
 Apply resilience to the entire request pipeline:
@@ -63,7 +70,11 @@ app.add_middleware(
 For convenience:
 
 ```python
+from fastapi import Depends, FastAPI
+from pyresilience import ResilienceConfig, RetryConfig
 from pyresilience.contrib.fastapi import resilient_dependency
+
+app = FastAPI()
 
 payment_dep = resilient_dependency(ResilienceConfig(
     retry=RetryConfig(max_attempts=3),
@@ -135,6 +146,7 @@ The middleware works under WSGI and under ASGI. Under ASGI it runs in sync mode:
 Apply resilience to specific views:
 
 ```python
+from django.http import JsonResponse
 from pyresilience.contrib.django import resilient_view
 from pyresilience import RetryConfig, TimeoutConfig, CircuitBreakerConfig
 
@@ -178,19 +190,26 @@ The extension holds one executor and applies it only to calls made through `resi
 ### Factory Pattern
 
 ```python
+from flask import Flask
+from pyresilience import ResilienceConfig, TimeoutConfig
+from pyresilience.contrib.flask import Resilience
+
 resilience = Resilience()
 
 def create_app():
     app = Flask(__name__)
-    resilience.init_app(app, config=ResilienceConfig(...))
+    resilience.init_app(app, config=ResilienceConfig(timeout=TimeoutConfig(seconds=30)))
     return app
 ```
 
 ### Per-Route Decorator
 
 ```python
+from flask import Flask
 from pyresilience.contrib.flask import resilient_route
 from pyresilience import RetryConfig, TimeoutConfig
+
+app = Flask(__name__)
 
 @app.route("/data")
 @resilient_route(
@@ -219,6 +238,8 @@ The framework integrations are convenience wrappers — the core `@resilient()` 
     When using async frameworks (FastAPI, async Django), your `FallbackConfig.handler` can be an async function. pyresilience detects this automatically and awaits the handler:
 
     ```python
+    from pyresilience import resilient, FallbackConfig
+
     async def async_fallback(exc: Exception) -> dict:
         return {"status": "degraded", "error": str(exc)}
 

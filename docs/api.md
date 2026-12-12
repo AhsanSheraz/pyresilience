@@ -1,27 +1,43 @@
-# API Reference
+---
+title: "pyresilience API Reference: Decorator and Configs"
+description: "Reference for the pyresilience API: the @resilient decorator, RetryConfig, CircuitBreakerConfig, TimeoutConfig and the other configs, with their defaults."
+---
+
+# pyresilience API Reference
+
+Parameters and defaults of the public pyresilience API: the `@resilient` decorator, the config classes, the registry, shared state, presets, the `contrib` helpers, events and exceptions.
+
+!!! note "Version notes"
+    Added in 0.5.0: the `shared_state` parameter; `TimeoutConfig.total_seconds` and `stream_idle_seconds`; `RateLimiterConfig.cost`, `actual_cost`, `limits`, `feedback` and `charge_retries`; `RateLimit` and `RateLimitFeedback`; `FallbackConfig.alternatives`, `cooldown` and `cooldown_threshold`; `SharedStateConfig`, `StateBackend`, `InMemoryBackend` and `RedisBackend`; `rate_limit_feedback()`; the `llm_policy()` token options; `RetryBudget.refund()`. Changed in 0.5.1: the default `TimeoutConfig.pool_size` is 64 (it was 4).
 
 ## Decorator
 
 ### `resilient`
 
-The main decorator that applies resilience patterns.
+The main decorator that applies resilience patterns. All parameters are keyword-only and default to `None`, which leaves the pattern off.
+
+| Parameter | Type | Pattern |
+|-----------|------|---------|
+| `retry` | `RetryConfig` | Retry with backoff |
+| `timeout` | `TimeoutConfig` | Timeout per attempt, overall deadline, stream idle timeout |
+| `circuit_breaker` | `CircuitBreakerConfig` | Circuit breaker |
+| `fallback` | `FallbackConfig` | Fallback value, handler or alternatives |
+| `bulkhead` | `BulkheadConfig` | Concurrency limit |
+| `rate_limiter` | `RateLimiterConfig` | Client-side rate limit |
+| `cache` | `CacheConfig` | Result cache with TTL |
+| `retry_budget` | `RetryBudgetConfig` | Cap on retries of this function |
+| `listeners` | `list` of callables | Called with a `ResilienceEvent` for every event |
+| `shared_state` | `SharedStateConfig` | Share state between processes (0.5.0+) |
 
 ```python
-@resilient(
-    retry=RetryConfig(...),
-    timeout=TimeoutConfig(...),
-    circuit_breaker=CircuitBreakerConfig(...),
-    fallback=FallbackConfig(...),
-    bulkhead=BulkheadConfig(...),
-    rate_limiter=RateLimiterConfig(...),
-    cache=CacheConfig(...),
-    retry_budget=RetryBudgetConfig(...),
-    listeners=[...],
-    shared_state=SharedStateConfig(...),
-)
+from pyresilience import resilient, RetryConfig, TimeoutConfig
+
+@resilient(retry=RetryConfig(max_attempts=3), timeout=TimeoutConfig(seconds=10))
+def fetch_report(report_id: str) -> dict:
+    ...
 ```
 
-Can also be used bare: `@resilient` applies default retry (3 attempts).
+Can also be used bare: `@resilient` (like `@resilient()`) enables no pattern and calls the function once; it has been a passthrough since 0.2.0. For retries with the default settings, pass `retry=RetryConfig()` (3 attempts in total, the first call included).
 
 ## Configuration Classes
 
@@ -59,7 +75,7 @@ Can also be used bare: `@resilient` applies default retry (3 attempts).
 | `error_types` | `Sequence[Type]` | `(Exception,)` | Failures that count |
 | `sliding_window_size` | `int` | `0` | Sliding window size (0 = consecutive count mode) |
 | `failure_rate_threshold` | `float` | `0.5` | Failure rate to trip (sliding window mode) |
-| `minimum_calls` | `int` | `0` | Min calls before evaluating thresholds |
+| `minimum_calls` | `int` | `0` | Min calls before evaluating thresholds (`0` = a full window) |
 | `slow_call_duration` | `float` | `0.0` | Slow call threshold in seconds (0 = disabled) |
 | `slow_call_rate_threshold` | `float` | `1.0` | Slow call rate to trip the circuit |
 | `ignore_on` | `Sequence[Type]` | `()` | Exception types never counted as failures; takes precedence over `error_types` |
@@ -72,22 +88,23 @@ Can also be used bare: `@resilient` applies default retry (3 attempts).
 | `record_success()` | Record a successful call |
 | `record_failure()` | Record a failed call |
 | `reset()` | Reset to CLOSED state with zeroed counters |
-| `force_open()` | Force transition to OPEN state |
+| `force_open()` | Force transition to OPEN state; it turns HALF_OPEN after `recovery_timeout` |
 | `force_close()` | Force transition to CLOSED state |
 | `state` | Current `CircuitState` |
+| `failure_count` | Current consecutive failure count |
 | `metrics` | Real-time metrics dict (failure_rate, slow_call_rate, total_calls, state) |
 
 ### `FallbackConfig`
 
 | Parameter | Type | Default | Description |
 |-----------|------|---------|-------------|
-| `handler` | `Callable or Any` | `None` | Fallback value, `fn(exc)`, or async `fn(exc)`. When `None`, `fallback_on` is auto-cleared to `()` |
+| `handler` | `Callable or Any` | `None` | Fallback value, `fn(exc)`, or async `fn(exc)`. When `None` and there is no alternative, `fallback_on` is auto-cleared to `()` |
 | `fallback_on` | `Sequence[Type]` | `(Exception,)` | Exceptions triggering fallback. Auto-cleared when there is no handler and no alternative |
 | `alternatives` | `Sequence[Callable]` | `()` | Callables tried in order with the original arguments before the handler |
 | `cooldown` | `float` | `0.0` | Seconds a failing target (the function or an alternative) is skipped. `0` disables |
 | `cooldown_threshold` | `int` | `1` | Consecutive failures that start a cooldown |
 
-`FallbackConfig()` is safe to call with no arguments. The handler can be an async function when decorating async functions; any awaitable it returns is awaited. See [Fallback](core/fallback.md).
+`FallbackConfig()` accepts no arguments: errors of the function are then raised, but a call rejected by a circuit breaker, rate limiter or bulkhead returns `None` (0.5.1). The handler can be an async function when decorating async functions; any awaitable it returns is awaited. See [Fallback](core/fallback.md).
 
 ### `BulkheadConfig`
 
@@ -191,17 +208,20 @@ Thread-safe `StateBackend` in process memory. Also offers `keys()`.
 | Parameter | Type | Default | Description |
 |-----------|------|---------|-------------|
 | `max_retries` | `int` | `100` | Maximum retry tokens in the budget pool |
-| `refill_rate` | `float` | `10` | Tokens refilled per second |
+| `refill_rate` | `float` | `10.0` | Tokens refilled per second |
+
+`@resilient(retry_budget=...)` gives each decorated function its own budget. Functions registered under one registry name share one; see [Retry Budget](core/retry.md#retry-budget).
 
 ### `RetryBudget`
 
-Shared retry budget instance. Created with `RetryBudget(RetryBudgetConfig(...))`.
+The token bucket behind `retry_budget`, for direct use: `RetryBudget(RetryBudgetConfig(...))`. An instance cannot be passed to `@resilient`.
 
 | Method | Description |
 |--------|-------------|
 | `acquire()` | Consume a retry token. Returns `True` if granted, `False` if exhausted |
-| `available` | Number of tokens currently available |
+| `available` | Number of tokens currently available (a float) |
 | `refund()` | Give back one token that was acquired but not used |
+| `reset()` | Refill the budget to `max_retries` |
 
 ## Context
 
@@ -245,32 +265,39 @@ Activates in-flight call counting. Disabled by default to avoid overhead. Once e
 
 ### `health_check(registry)`
 
-Returns a dict summarizing resilience state for all registered functions in a `ResilienceRegistry`.
+Returns the circuit breaker state and failure count for each name of a `ResilienceRegistry` whose config has a circuit breaker and that has a decorated function.
 
 ```python
-from pyresilience import ResilienceRegistry, health_check
+from pyresilience import CircuitBreakerConfig, ResilienceConfig, ResilienceRegistry, health_check
+
+registry = ResilienceRegistry()
+registry.register("payment-api", ResilienceConfig(circuit_breaker=CircuitBreakerConfig()))
+
+@registry.decorator("payment-api")
+def charge(amount: float) -> dict:
+    ...
 
 status = health_check(registry)
-# {"payment-api": {"circuit_breaker": "closed", "in_flight": 3, ...}, ...}
+# {"payment-api": {"circuit_breaker": {"state": "closed", "failure_count": 0}}}
 ```
 
 ## Presets
 
 ### `http_policy(**kwargs)`
 
-Optimized for HTTP API calls: 10s timeout, 3 retries, circuit breaker at 5 failures.
+Optimized for HTTP API calls: 10s timeout, 3 attempts (2 retries), circuit breaker at 5 failures.
 
 ### `db_policy(**kwargs)`
 
-Optimized for database calls: 30s timeout, 2 retries, bulkhead of 10, circuit at 3 failures.
+Optimized for database calls: 30s timeout, 2 attempts (1 retry), bulkhead of 10, circuit at 3 failures.
 
 ### `queue_policy(**kwargs)`
 
-Optimized for message queues: 15s timeout, 5 retries, circuit at 10 failures.
+Optimized for message queues: 15s timeout, 5 attempts (4 retries), circuit at 10 failures.
 
 ### `strict_policy(**kwargs)`
 
-Fail-fast policy: 5s timeout, 1 retry, no jitter.
+Fail-fast policy: 5s timeout, 1 attempt (no retries), no jitter.
 
 ### `llm_policy(**kwargs)`
 
@@ -315,6 +342,8 @@ does not import a Redis library.
 
 `ResilienceListener` that emits structured JSON log lines. Uses `orjson` if available, falls back to stdlib `json`.
 
+`JsonEventLogger(logger_name="pyresilience", level=logging.INFO, include_timestamp=True)`. Each line has the keys `event`, `function` and `timestamp`, plus `attempt`, `error_type`, `error_message`, `detail` and `context` when they are set.
+
 ### `MetricsCollector`
 
 In-memory metrics collector.
@@ -334,7 +363,7 @@ In-memory metrics collector.
 |-------|------|-------------|
 | `event_type` | `EventType` | Type of event |
 | `function_name` | `str` | Decorated function name |
-| `attempt` | `int` | Current attempt number |
+| `attempt` | `int` | Current attempt number (0 when not tied to an attempt) |
 | `error` | `BaseException?` | The exception, if any |
 | `detail` | `str` | Additional detail |
 | `context` | `Optional[dict]` | Request-scoped metadata from `resilience_context` |
@@ -344,7 +373,14 @@ In-memory metrics collector.
 
 `RETRY`, `RETRY_EXHAUSTED`, `TIMEOUT`, `CIRCUIT_OPEN`, `CIRCUIT_HALF_OPEN`, `CIRCUIT_CLOSED`, `FALLBACK_USED`, `COOLDOWN`, `BULKHEAD_REJECTED`, `RATE_LIMITED`, `CACHE_HIT`, `CACHE_MISS`, `SUCCESS`, `FAILURE`, `SLOW_CALL`
 
+`CIRCUIT_HALF_OPEN` is defined but not emitted by pyresilience 0.5.1.
+
 ## Exceptions
+
+All exceptions raised by pyresilience itself subclass `ResilienceError`, which subclasses `Exception`. Besides the two described below:
+
+- `CircuitOpenError` is raised when the circuit breaker is open and rejects a call.
+- `ResilienceTimeoutError` is raised when a call exceeds its timeout or the overall deadline, or when a stream stays idle longer than `stream_idle_seconds`. It is also a subclass of the built-in `TimeoutError`, so `except TimeoutError` catches it.
 
 ### `BulkheadFullError`
 

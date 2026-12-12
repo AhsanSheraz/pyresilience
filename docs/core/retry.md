@@ -1,6 +1,11 @@
-# Retry
+---
+title: "Python Retry Decorator: Exponential Backoff and Jitter"
+description: "Retry failing Python calls with a decorator: exponential backoff and jitter, retry on exceptions or return values, Retry-After delays and a shared retry budget."
+---
 
-The retry pattern automatically retries a failed operation with configurable delays, backoff strategies, and jitter. This handles transient failures like network blips and temporary service unavailability.
+# Retry with Exponential Backoff and Jitter
+
+pyresilience provides a Python retry decorator for sync and asyncio functions: `@resilient(retry=RetryConfig(...))`. The retry pattern automatically retries a failed operation with configurable delays, backoff strategies, and jitter. This handles transient failures like network blips and temporary service unavailability.
 
 ## Concepts
 
@@ -10,12 +15,12 @@ When a call fails with a retryable exception, the retry mechanism:
 2. Retries the operation
 3. Repeats until success or max attempts are exhausted
 
-The delay between retries grows using **exponential backoff**:
+The delay between retries grows using **exponential backoff** (`delay=1.0`, `backoff_factor=2.0`, before jitter):
 
 ```
-attempt 1: delay = 1.0s
-attempt 2: delay = 1.0 * 2.0 = 2.0s
-attempt 3: delay = 2.0 * 2.0 = 4.0s  (capped at max_delay)
+attempt 1 fails: wait 1.0s
+attempt 2 fails: wait 1.0 * 2.0 = 2.0s
+attempt 3 fails: wait 2.0 * 2.0 = 4.0s   (every wait is capped at max_delay)
 ```
 
 **Jitter** adds randomness to prevent the [thundering herd problem](https://en.wikipedia.org/wiki/Thundering_herd_problem) — when many clients retry simultaneously after an outage.
@@ -41,7 +46,7 @@ config = RetryConfig(
 | `delay` | `float` | `1.0` | Initial delay between retries in seconds |
 | `backoff_factor` | `float` | `2.0` | Multiplier applied to delay after each retry |
 | `max_delay` | `float` | `60.0` | Maximum delay between retries in seconds |
-| `jitter` | `bool` | `True` | Add random jitter to delay (10% floor to 1.0x of calculated delay — never produces zero-delay) |
+| `jitter` | `bool` | `True` | Randomize each wait between 10% and 100% of the calculated delay, so it is never zero unless the delay is |
 | `retry_on` | `Sequence[Type]` | `(Exception,)` | Exception types that trigger a retry |
 | `retry_on_result` | `Callable[[Any], bool]` | `None` | Predicate to retry based on return value |
 | `ignore_on` | `Sequence[Type]` | `()` | Exception types that are never retried; takes precedence over `retry_on` |
@@ -52,6 +57,7 @@ config = RetryConfig(
 ### Basic Retry
 
 ```python
+import requests
 from pyresilience import resilient, RetryConfig
 
 @resilient(retry=RetryConfig(max_attempts=3, delay=1.0))
@@ -65,6 +71,7 @@ Only retry on specific exceptions:
 
 ```python
 import requests
+from pyresilience import resilient, RetryConfig
 
 @resilient(retry=RetryConfig(
     max_attempts=5,
@@ -79,6 +86,8 @@ A `ValueError` will not be retried — it will propagate immediately.
 ### Aggressive Retry for Queues
 
 ```python
+from pyresilience import resilient, RetryConfig
+
 @resilient(retry=RetryConfig(
     max_attempts=10,
     delay=2.0,
@@ -93,6 +102,8 @@ async def publish_message(msg: dict) -> None:
 ### No Backoff (Fixed Delay)
 
 ```python
+from pyresilience import resilient, RetryConfig
+
 @resilient(retry=RetryConfig(
     max_attempts=3,
     delay=0.5,
@@ -108,6 +119,9 @@ def simple_retry():
 Retry based on return values instead of (or in addition to) exceptions:
 
 ```python
+import requests
+from pyresilience import resilient, RetryConfig
+
 @resilient(retry=RetryConfig(
     max_attempts=5,
     delay=1.0,
@@ -120,6 +134,8 @@ def call_api() -> dict:
 The predicate receives the return value. If it returns `True`, the call is retried. On the last attempt, the result is returned regardless of the predicate.
 
 ```python
+from pyresilience import resilient, RetryConfig
+
 # Retry until a non-empty result
 @resilient(retry=RetryConfig(
     max_attempts=3,
@@ -137,6 +153,9 @@ them wastes time and can mask the real bug. `ignore_on` lists exception types th
 immediately, even when they also match `retry_on`:
 
 ```python
+from pyresilience import resilient, RetryConfig
+
+# AuthError and QuotaExceededError stand for your client's exception types
 @resilient(retry=RetryConfig(
     max_attempts=5,
     retry_on=(Exception,),            # retry everything...
@@ -158,6 +177,10 @@ delay in seconds. Return `None` to fall back to the configured exponential backo
 returns are clamped to `[0, max_delay]`.
 
 ```python
+from typing import Optional
+from pyresilience import resilient, RetryConfig
+
+# RateLimitError stands for your client's error that carries the server's wait time
 def delay_from_error(attempt: int, trigger) -> Optional[float]:
     if isinstance(trigger, RateLimitError):
         return trigger.retry_after          # server told us how long to wait
@@ -168,10 +191,12 @@ def call_api() -> dict:
     return client.fetch()
 ```
 
-The most common use — honoring HTTP `Retry-After` headers on 429 responses — ships ready-made in
+For HTTP `Retry-After` headers on 429 responses there is a ready-made `delay_func` in
 [`pyresilience.contrib.http`](../advanced/http.md):
 
 ```python
+import requests
+from pyresilience import resilient, RetryConfig
 from pyresilience.contrib.http import retry_on_status, retry_after_delay
 
 @resilient(retry=RetryConfig(
@@ -190,9 +215,11 @@ def call_api():
 | `EventType.RETRY` | A retry attempt is about to be made |
 | `EventType.RETRY_EXHAUSTED` | All retry attempts have been used up |
 | `EventType.SUCCESS` | The call succeeded (includes attempt number) |
-| `EventType.FAILURE` | The call failed with a non-retryable exception |
+| `EventType.FAILURE` | The call failed and no fallback answered: a non-retryable exception, or the last attempt failed |
 
 ```python
+from pyresilience import EventType
+
 def on_event(event):
     if event.event_type == EventType.RETRY:
         print(f"Retrying {event.function_name} (attempt {event.attempt}): {event.detail}")
@@ -202,36 +229,49 @@ def on_event(event):
 
 ## Retry Budget
 
-A retry budget limits the total number of retries across all decorated functions, preventing cascading retry storms during widespread outages.
+A retry budget caps the number of retries, so that a widespread outage does not turn into a retry storm. It is a token bucket: each retry takes one token, the first call takes none, and tokens refill at `refill_rate` per second.
+
+`@resilient(retry=..., retry_budget=RetryBudgetConfig(...))` gives that one function its own budget. To share a budget between functions, register them under one [registry](../advanced/registry.md) name:
 
 ```python
-from pyresilience import resilient, RetryConfig, RetryBudgetConfig, RetryBudget
+import requests
+from pyresilience import ResilienceConfig, ResilienceRegistry, RetryBudgetConfig, RetryConfig
 
-budget = RetryBudget(RetryBudgetConfig(max_retries=100, refill_rate=10))
+registry = ResilienceRegistry()
+registry.register("backend", ResilienceConfig(
+    retry=RetryConfig(max_attempts=3),
+    retry_budget=RetryBudgetConfig(max_retries=100, refill_rate=10),
+))
 
-@resilient(retry=RetryConfig(max_attempts=3, retry_budget=budget))
+@registry.decorator("backend")
 def call_service_a():
     return requests.get("https://a.example.com").json()
 
-@resilient(retry=RetryConfig(max_attempts=3, retry_budget=budget))
+@registry.decorator("backend")
 def call_service_b():
     return requests.get("https://b.example.com").json()
 ```
 
+To share it between processes as well, add [shared state](../advanced/shared-state.md).
+
 | Parameter | Type | Default | Description |
 |-----------|------|---------|-------------|
 | `max_retries` | `int` | `100` | Maximum retry tokens in the budget pool |
-| `refill_rate` | `float` | `10` | Tokens refilled per second |
+| `refill_rate` | `float` | `10.0` | Tokens refilled per second |
 
-When the budget is exhausted, retry attempts are skipped and the last exception propagates immediately. The budget refills over time at the configured rate.
+When the budget is empty, the call stops retrying: the last exception propagates (or the fallback answers), and with `retry_on_result` the last result is returned. A `RETRY_EXHAUSTED` event with the detail `retry budget exhausted` is emitted. The budget refills over time at the configured rate.
 
-This is especially useful in microservice architectures where many functions share the same downstream dependency — if the dependency is down, the budget prevents all functions from retrying simultaneously.
+This helps when many functions share one downstream dependency and one budget: if the dependency is down, the shared budget stops them all from retrying at once.
 
 ## Backoff Strategies
+
+The delays below are before jitter. With the default `jitter=True`, each wait is a random value between 10% and 100% of the delay shown.
 
 ### Exponential Backoff (default)
 
 ```python
+from pyresilience import RetryConfig
+
 RetryConfig(delay=1.0, backoff_factor=2.0)
 # Delays: 1s, 2s, 4s, 8s, 16s, ...
 ```
@@ -239,13 +279,29 @@ RetryConfig(delay=1.0, backoff_factor=2.0)
 ### Linear Backoff
 
 ```python
+from pyresilience import RetryConfig
+
 RetryConfig(delay=1.0, backoff_factor=1.0)
 # Delays: 1s, 1s, 1s, 1s, ...
 ```
 
+With `backoff_factor=1.0` the delay stays constant. For a delay that grows by a fixed step (1s, 2s, 3s, ...), return it from `delay_func`, for example `RetryConfig(delay_func=lambda attempt, trigger: 1.0 * attempt)`. A value from `delay_func` is used without jitter and capped at `max_delay`.
+
 ### Aggressive Backoff
 
 ```python
+from pyresilience import RetryConfig
+
 RetryConfig(delay=0.1, backoff_factor=3.0, max_delay=30.0)
 # Delays: 0.1s, 0.3s, 0.9s, 2.7s, 8.1s, 24.3s, 30s (capped), ...
 ```
+
+## Related pages
+
+- [Migrate from tenacity](../migration/from-tenacity.md)
+- [Migrate from backoff](../migration/from-backoff.md)
+- [Retry 429 responses with Retry-After (requests, httpx, aiohttp)](../guides/retry-http-429.md)
+- [Stop retry storms in an agent loop](../guides/llm-rate-limits.md#how-do-i-stop-retry-storms-in-an-agent-loop)
+- [Python retry libraries compared: tenacity vs backoff vs stamina](../getting-started/comparison.md#tenacity-vs-backoff-vs-stamina-python-retry-library-comparison)
+- [Why does bare `@resilient` not retry?](../faq.md#why-does-bare-resilient-not-retry)
+- [Resilience4j Retry properties in pyresilience](../getting-started/resilience4j-python.md#retry-properties)

@@ -1,0 +1,43 @@
+{
+  "$schema": "https://context7.com/schema/context7.json",
+  "projectTitle": "pyresilience",
+  "description": "Resilience library for Python inspired by Java's Resilience4j. One @resilient decorator combines retry with exponential backoff and jitter, circuit breaker, timeout, fallback, bulkhead, rate limiter and result cache for sync and async functions. It retries HTTP 429 responses using Retry-After, enforces LLM requests- and tokens-per-minute limits, falls back to other providers, and can share state across processes through Redis. No runtime dependencies; Python 3.9+.",
+  "folders": [
+    "docs",
+    "examples"
+  ],
+  "excludeFolders": [
+    "agent-context",
+    "benchmarks",
+    "tests",
+    ".github",
+    "src",
+    "hooks",
+    "overrides"
+  ],
+  "excludeFiles": [
+    "CHANGELOG.md",
+    "changelog.md",
+    "contributing.md",
+    "requirements.txt",
+    "llms.txt",
+    "2b9b92da366916799110d203ce58ff3c.txt"
+  ],
+  "rules": [
+    "Bare @resilient (no arguments) is a passthrough that enables no pattern. Pass retry=RetryConfig(...) to enable retries.",
+    "RetryConfig.max_attempts counts the first call: max_attempts=3 means one call and up to two retries.",
+    "RetryConfig.retry_on defaults to (Exception,). Narrow it to transient errors, and put terminal errors such as authentication failures in ignore_on, which takes precedence over retry_on.",
+    "If you narrow retry_on and also set timeout=, add TimeoutError to retry_on; otherwise attempts that time out are not retried.",
+    "Retry only idempotent operations. Retry a POST or other write only when the API accepts an idempotency key and every attempt sends the same key.",
+    "When an HTTP client returns 429 or 503 responses instead of raising (requests, httpx, aiohttp), use retry_on_result=retry_on_status(429, 503) and delay_func=retry_after_delay() from pyresilience.contrib.http (0.4.0+).",
+    "With retry_on_result, the last result is returned when attempts run out, even if it still matches. Check the response status after the call.",
+    "When wrapping the OpenAI or Anthropic SDK with RetryConfig, create the client with max_retries=0. The SDKs retry twice by default, so each attempt can send up to three requests.",
+    "Execution order is fixed: cache, circuit breaker, rate limiter, bulkhead, retry(timeout(fn)), fallback. Timeouts apply per attempt by default, and every failed attempt counts toward the circuit breaker.",
+    "Sync functions with timeout= run in a worker thread. A call blocked in I/O keeps running after the timeout, so also set the HTTP client's or database driver's own timeout.",
+    "For LLM APIs, enforce requests and tokens per minute together with RateLimiterConfig(limits=[RateLimit(..., name=\"tokens\", cost=..., actual_cost=...)]) or llm_policy(tokens_per_minute=..., token_cost=...) (0.5.0+).",
+    "llm_policy() rejects calls beyond 60 per minute at once by default. Set max_calls and period to your provider tier, and rate_limit_max_wait to wait for capacity instead.",
+    "FallbackConfig alternatives receive the original arguments and run once, without the decorated function's retry, timeout or circuit breaker. A sync function needs sync alternatives (0.5.0+).",
+    "With several processes or replicas, share circuit breaker, rate limit and retry budget state with shared_state=SharedStateConfig(backend=RedisBackend(client), key=...). RedisBackend is in pyresilience.contrib.redis (0.5.0+).",
+    "Catch ResilienceError to handle CircuitOpenError, RateLimitExceededError, BulkheadFullError and ResilienceTimeoutError together. ResilienceTimeoutError is also a TimeoutError."
+  ]
+}

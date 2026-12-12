@@ -1,6 +1,11 @@
-# RateLimiter
+---
+title: "Python Rate Limiter Decorator (Token Bucket)"
+description: "Rate limit Python calls with a token bucket decorator: calls per second or minute, weighted costs, LLM tokens per minute and the server's Retry-After headers."
+---
 
-The rate limiter pattern controls the rate of calls to a function using a token bucket algorithm. Unlike the bulkhead (which limits concurrent calls), the rate limiter limits calls per time period.
+# Rate Limiter (Token Bucket)
+
+pyresilience provides a Python rate limiter decorator for sync and asyncio functions: `@resilient(rate_limiter=RateLimiterConfig(...))`. The rate limiter pattern controls the rate of calls to a function using a token bucket algorithm. Unlike the bulkhead (which limits concurrent calls), the rate limiter limits calls per time period.
 
 ## Concepts
 
@@ -68,11 +73,14 @@ The primary limit (`max_calls` per `period`) is named `"calls"`. Each additional
 | `cost` | `Callable[..., float]` | `None` | Units a call consumes, computed from its arguments. Default: 1 per call |
 | `actual_cost` | `Callable[[Any], Optional[float]]` | `None` | Units really consumed, computed from the result |
 
+`cost`, `actual_cost`, `limits`, `feedback`, `charge_retries`, `RateLimit` and limits shared between processes require pyresilience 0.5.0 or later.
+
 ## Usage
 
 ### Basic Rate Limiting
 
 ```python
+import requests
 from pyresilience import resilient, RateLimiterConfig
 
 # Allow 10 requests per second
@@ -86,6 +94,9 @@ def call_api(endpoint: str) -> dict:
 Allow callers to wait for a token instead of immediate rejection:
 
 ```python
+import requests
+from pyresilience import resilient, RateLimiterConfig
+
 # 100 calls per minute, wait up to 5 seconds for a token
 @resilient(rate_limiter=RateLimiterConfig(
     max_calls=100,
@@ -99,6 +110,9 @@ def call_api() -> dict:
 ### Async Rate Limiting
 
 ```python
+import aiohttp
+from pyresilience import resilient, RateLimiterConfig
+
 @resilient(rate_limiter=RateLimiterConfig(max_calls=50, period=1.0))
 async def async_call() -> dict:
     async with aiohttp.ClientSession() as session:
@@ -111,6 +125,7 @@ async def async_call() -> dict:
 Return a queued/deferred response instead of rejecting:
 
 ```python
+import requests
 from pyresilience import (
     resilient, RateLimiterConfig, FallbackConfig, RateLimitExceededError
 )
@@ -129,6 +144,9 @@ def call_api() -> dict:
 ### Combined with Circuit Breaker
 
 ```python
+import requests
+from pyresilience import resilient, CircuitBreakerConfig, RateLimiterConfig, RetryConfig
+
 @resilient(
     rate_limiter=RateLimiterConfig(max_calls=100, period=60.0),
     circuit_breaker=CircuitBreakerConfig(failure_threshold=5),
@@ -159,6 +177,8 @@ def call_api() -> dict: ...
 Not every call costs the same. `cost` receives the call's arguments and returns its weight:
 
 ```python
+from pyresilience import resilient, RateLimiterConfig
+
 # A batch of 50 items uses 50 units of a 500-items-per-minute limit
 @resilient(rate_limiter=RateLimiterConfig(
     max_calls=500,
@@ -177,6 +197,11 @@ Waiting callers are not queued. With `max_wait`, a call with a large cost can be
 LLM providers limit requests per minute **and** tokens per minute. Reserve an estimate before the call and settle the difference afterwards:
 
 ```python
+from openai import OpenAI
+from pyresilience import resilient, RateLimit, RateLimiterConfig
+
+client = OpenAI()
+
 @resilient(rate_limiter=RateLimiterConfig(
     max_calls=60,               # requests per minute
     period=60.0,
@@ -210,7 +235,7 @@ from pyresilience.contrib.http import rate_limit_feedback
 RateLimiterConfig(
     max_calls=60,
     period=60.0,
-    limits=[RateLimit(90_000, 60.0, name="tokens", cost=estimate_tokens)],
+    limits=[RateLimit(90_000, 60.0, name="tokens", cost=lambda prompt: len(prompt) // 4)],
     feedback=rate_limit_feedback(),
 )
 ```
@@ -234,6 +259,8 @@ A level is only ever lowered by feedback, never raised. You can write your own f
 By default capacity is taken once per call, and retries are free. With `charge_retries=True` each retry attempt is debited as well, without waiting, so a burst of retries slows down the calls that follow:
 
 ```python
+from pyresilience import resilient, RateLimiterConfig, RetryConfig
+
 @resilient(
     retry=RetryConfig(max_attempts=4),
     rate_limiter=RateLimiterConfig(max_calls=60, period=60.0, charge_retries=True),
@@ -251,12 +278,17 @@ With several replicas, each process has its own bucket and the real rate is mult
 |-------|------|
 | `EventType.RATE_LIMITED` | A call was rejected because the rate limit was exceeded |
 
-When the configuration uses `cost`, `limits`, `feedback` or `charge_retries`, the event's `detail` and the `RateLimitExceededError` message name the limit that rejected the call, for example `limit 'tokens' exceeded`, or `server feedback` while the limiter is paused.
+When the configuration uses `cost`, `actual_cost`, `limits`, `feedback`, `charge_retries` or shared state, the event's `detail` and the `RateLimitExceededError` message name the limit that rejected the call, for example `limit 'tokens' exceeded`, or `server feedback` while the limiter is paused.
 
 ## Exception
 
 ```python
-from pyresilience import RateLimitExceededError
+import time
+from pyresilience import RateLimitExceededError, RateLimiterConfig, resilient
+
+@resilient(rate_limiter=RateLimiterConfig(max_calls=10, period=1.0))
+def my_function():
+    ...
 
 try:
     result = my_function()
@@ -282,3 +314,8 @@ else:
 # Reset to full capacity
 rl.reset()
 ```
+
+## Related pages
+
+- [OpenAI and Anthropic rate limits in Python](../guides/llm-rate-limits.md): requests and tokens per minute
+- [Retry the call that got the 429](../guides/retry-http-429.md) and honor `Retry-After`

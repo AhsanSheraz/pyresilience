@@ -1,6 +1,11 @@
-# TimeLimiter (Timeout)
+---
+title: "Python Timeout Decorator for Sync and Async Calls"
+description: "Add a timeout to any Python function, sync or asyncio: a per-attempt limit, an overall deadline across retries and an idle timeout for streamed responses."
+---
 
-The time limiter pattern enforces a maximum execution time for each call. If the call exceeds the timeout, it is cancelled and a `TimeoutError` is raised.
+# Timeout (TimeLimiter)
+
+pyresilience provides a Python timeout decorator for sync and asyncio functions: `@resilient(timeout=TimeoutConfig(seconds=...))`. The time limiter pattern enforces a maximum execution time for each call. If the call exceeds the timeout, `ResilienceTimeoutError` (a subclass of the built-in `TimeoutError`) is raised and the call is cancelled (best effort for sync functions, see below).
 
 ## Concepts
 
@@ -17,7 +22,7 @@ Attempt 2: [── 3s ──] SUCCESS!
 
 | Mode | How it works |
 |------|-------------|
-| **Sync** | Runs the function in the caller's context on a thread pool that belongs to this function, uses `future.result(timeout=...)` with best-effort thread cancellation |
+| **Sync** | Runs the function in a copy of the caller's context on a thread pool that belongs to this function, uses `future.result(timeout=...)` with best-effort thread cancellation |
 | **Async** | Uses `asyncio.wait_for(coro, timeout=...)` |
 
 !!! note "Thread Cancellation (Sync)"
@@ -57,11 +62,14 @@ config = TimeoutConfig(
 | `stream_idle_seconds` | `Optional[float]` | `None` | Idle limit for results that are iterators or async iterators |
 | `pool_size` | `int` | `64` | Most sync calls of this function that can run at once under the timeout. A hard cap: extra calls wait for a free thread, and the wait counts against the timeout (see "Concurrency (Sync)" above) |
 
+`total_seconds` and `stream_idle_seconds` require pyresilience 0.5.0 or later. The `pool_size` default is 64 since 0.5.1; it was 4 before.
+
 ## Usage
 
 ### Basic Timeout
 
 ```python
+import requests
 from pyresilience import resilient, TimeoutConfig
 
 @resilient(timeout=TimeoutConfig(seconds=5.0))
@@ -74,6 +82,9 @@ def slow_operation() -> dict:
 Each retry attempt gets its own timeout:
 
 ```python
+import requests
+from pyresilience import resilient, RetryConfig, TimeoutConfig
+
 @resilient(
     retry=RetryConfig(max_attempts=3, delay=1.0),
     timeout=TimeoutConfig(seconds=10),
@@ -82,11 +93,14 @@ def call_api() -> dict:
     return requests.get("https://api.example.com").json()
 ```
 
-Total maximum time: 3 attempts * 10s timeout + 2 delays = ~32s worst case.
+Total maximum time: 3 attempts * 10s timeout + 2 retry waits (at most 1s and 2s) = about 33s worst case.
 
 ### Async Timeout
 
 ```python
+import aiohttp
+from pyresilience import resilient, TimeoutConfig
+
 @resilient(timeout=TimeoutConfig(seconds=5.0))
 async def async_fetch(url: str) -> dict:
     async with aiohttp.ClientSession() as session:
@@ -112,15 +126,18 @@ With `per_attempt=False`, the timeout is a total deadline shared across all atte
 ```
 @resilient(retry=RetryConfig(max_attempts=3), timeout=TimeoutConfig(seconds=5, per_attempt=False))
 
-Attempt 1: [── 3s ──] TIMEOUT!
-Attempt 2: [─ 1.5s ─] TIMEOUT! (remaining budget)
-Attempt 3: TIMEOUT! (no budget left)
+Attempt 1: [──── 3s ────] ConnectionError     wait up to 1s
+Attempt 2: [─ 1s left ─] TIMEOUT!             no time left for attempt 3
+           raise ResilienceTimeoutError("... exceeded total timeout budget of 5.0s")
 Total: 5s max
 ```
 
 Use `per_attempt=False` when you have a strict SLA and need to bound total latency:
 
 ```python
+import requests
+from pyresilience import resilient, RetryConfig, TimeoutConfig
+
 @resilient(
     retry=RetryConfig(max_attempts=3, delay=0.5),
     timeout=TimeoutConfig(seconds=5.0, per_attempt=False),
@@ -134,6 +151,9 @@ def call_with_deadline() -> dict:
 `total_seconds` bounds the whole call while `seconds` still bounds every attempt. Each attempt gets `min(seconds, time left)`:
 
 ```python
+import requests
+from pyresilience import resilient, RetryConfig, TimeoutConfig
+
 @resilient(
     retry=RetryConfig(max_attempts=4, delay=1.0),
     timeout=TimeoutConfig(seconds=10.0, total_seconds=30.0),
@@ -165,12 +185,18 @@ The deadline covers the attempts and the retry waits. It does not cover the wait
 A call that returns a stream finishes quickly; the waiting happens while the stream is consumed. `stream_idle_seconds` bounds the wait for the first item and between two items:
 
 ```python
+import asyncio
+from pyresilience import resilient, TimeoutConfig
+
 @resilient(timeout=TimeoutConfig(seconds=30.0, stream_idle_seconds=15.0))
 async def stream_completion(prompt: str):
     return client.stream(prompt)   # an async iterator
 
-async for chunk in await stream_completion("hello"):
-    ...   # ResilienceTimeoutError if no chunk arrives for 15s
+async def main():
+    async for chunk in await stream_completion("hello"):
+        ...   # ResilienceTimeoutError if no chunk arrives for 15s
+
+asyncio.run(main())
 ```
 
 - Applies when the function returns an iterator, generator, async iterator or async generator. Other results are returned unchanged.
@@ -187,6 +213,8 @@ async for chunk in await stream_completion("hello"):
 For latency-sensitive paths:
 
 ```python
+from pyresilience import resilient, TimeoutConfig
+
 @resilient(timeout=TimeoutConfig(seconds=1.0))
 def cache_lookup(key: str) -> dict:
     return redis_client.get(key)
@@ -199,6 +227,8 @@ def cache_lookup(key: str) -> dict:
 | `EventType.TIMEOUT` | A call exceeded the configured timeout |
 
 ```python
+from pyresilience import EventType
+
 def on_event(event):
     if event.event_type == EventType.TIMEOUT:
         print(f"{event.function_name} timed out: {event.detail}")
@@ -209,6 +239,13 @@ def on_event(event):
 ## Exception
 
 ```python
+import time
+from pyresilience import resilient, TimeoutConfig
+
+@resilient(timeout=TimeoutConfig(seconds=5.0))
+def slow_function():
+    time.sleep(10)
+
 try:
     result = slow_function()
 except TimeoutError as e:
@@ -216,4 +253,12 @@ except TimeoutError as e:
 ```
 
 !!! note
-    pyresilience raises `builtins.TimeoutError`, not `asyncio.TimeoutError`. This is consistent across sync and async modes.
+    pyresilience raises `ResilienceTimeoutError`, a subclass of `ResilienceError` and of the built-in `TimeoutError`, in sync and async code. On Python 3.9 and 3.10, `asyncio.TimeoutError` is a different class and does not catch it; from Python 3.11 on, `asyncio.TimeoutError` is an alias of `TimeoutError`.
+
+## Related pages
+
+- [How do I add a timeout to a Python function (sync and async)?](../faq.md#how-do-i-add-a-timeout-to-a-python-function-sync-and-async)
+- [Time out a stalled OpenAI stream](../guides/llm-rate-limits.md#how-do-i-time-out-a-stalled-streaming-response)
+- [Give up when `Retry-After` does not fit the deadline](../guides/retry-http-429.md#what-if-the-server-asks-me-to-wait-too-long)
+- [Replace backoff's `max_time` with `total_seconds`](../migration/from-backoff.md#limit-the-total-retry-time-max_time)
+- [Does tenacity have a timeout per attempt?](../migration/from-tenacity.md#does-tenacity-have-a-timeout-per-attempt)

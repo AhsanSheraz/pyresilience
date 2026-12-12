@@ -1,12 +1,19 @@
-# Registry
+---
+title: "Share a Circuit Breaker Across Python Functions"
+description: "Share one circuit breaker, rate limiter and retry budget between Python functions with a named registry, and manage resilience configs in one place."
+---
 
-The registry provides centralized management of named resilience configurations. Multiple functions decorated with the same registry name share the same circuit breaker, rate limiter, and other stateful components.
+# Registry: Share State Between Functions
+
+The pyresilience registry provides centralized management of named resilience configurations. Multiple Python functions decorated with the same registry name share the same circuit breaker, rate limiter, and other stateful components.
 
 ## Concepts
 
 Without a registry, each `@resilient()` call creates its own independent circuit breaker:
 
 ```python
+from pyresilience import resilient, CircuitBreakerConfig
+
 # These have SEPARATE circuit breakers — one can be open while the other is closed
 @resilient(circuit_breaker=CircuitBreakerConfig(failure_threshold=5))
 def charge_card(): ...
@@ -18,6 +25,8 @@ def refund_card(): ...
 With a registry, they **share state**:
 
 ```python
+from pyresilience import CircuitBreakerConfig, ResilienceConfig, ResilienceRegistry
+
 registry = ResilienceRegistry()
 registry.register("payment-api", ResilienceConfig(
     circuit_breaker=CircuitBreakerConfig(failure_threshold=5),
@@ -72,6 +81,8 @@ async def check_stock(item_id: str) -> int:
 Set a default config for unregistered names:
 
 ```python
+from pyresilience import ResilienceConfig, ResilienceRegistry, RetryConfig, TimeoutConfig
+
 registry = ResilienceRegistry()
 registry.set_default(ResilienceConfig(
     retry=RetryConfig(max_attempts=2),
@@ -87,10 +98,17 @@ def track_event(event: dict) -> None:
 ### Querying the Registry
 
 ```python
-# Get a specific config
+from pyresilience import CircuitBreakerConfig, ResilienceConfig, ResilienceRegistry
+
+registry = ResilienceRegistry()
+registry.register("payment-api", ResilienceConfig(circuit_breaker=CircuitBreakerConfig()))
+registry.register("inventory-api", ResilienceConfig(circuit_breaker=CircuitBreakerConfig()))
+registry.set_default(ResilienceConfig())
+
+# Get a specific config (None if the name is not registered)
 config = registry.get("payment-api")
 
-# Get config with fallback to default
+# Get config with fallback to default (KeyError when no default is set)
 config = registry.get_or_default("unknown-api")
 
 # List all registered names
@@ -105,11 +123,13 @@ registry.clear()
 
 ### Dynamic Registration
 
-Register configs at application startup:
+Register configs at application startup, before the modules that use them are imported. `registry.decorator(name)` looks up the config when the function is decorated, which happens when its module is imported. If the name is not registered and no default is set, decorating raises `KeyError`.
 
 ```python
 # config.py
-from pyresilience import ResilienceRegistry, ResilienceConfig, RetryConfig, CircuitBreakerConfig
+from pyresilience import (
+    CircuitBreakerConfig, ResilienceConfig, ResilienceRegistry, RetryConfig, TimeoutConfig,
+)
 
 registry = ResilienceRegistry()
 
@@ -140,9 +160,12 @@ async def get_user(user_id: int) -> dict: ...
 # main.py
 from config import configure_resilience
 
-configure_resilience()
-# Now all decorated functions use the registered configs
+configure_resilience()   # first: services.py looks the names up when it is imported
+
+import services  # noqa: E402
 ```
+
+Registering a name again affects only functions decorated afterwards. Functions decorated earlier keep the config and the state they were created with, and so does a function that was decorated with the default config before its name was registered.
 
 ## Shared State
 
@@ -161,6 +184,11 @@ This models real-world dependencies: if the payment API is down, all payment ope
 The registry handles both sync and async functions transparently:
 
 ```python
+from pyresilience import CircuitBreakerConfig, ResilienceConfig, ResilienceRegistry
+
+registry = ResilienceRegistry()
+registry.register("payment-api", ResilienceConfig(circuit_breaker=CircuitBreakerConfig()))
+
 @registry.decorator("payment-api")
 def sync_charge(amount: float) -> dict:
     return payment_client.charge(amount)
@@ -170,9 +198,14 @@ async def async_charge(amount: float) -> dict:
     return await payment_client.async_charge(amount)
 ```
 
-Sync and async functions under one name share the circuit breaker, the rate limits, the retry budget and the fallback cooldown state: if `sync_charge` opens the circuit, `async_charge` is blocked too, and both count against the same rate limit.
+Since 0.5.0, sync and async functions under one name share the circuit breaker, the rate limits, the retry budget and the fallback cooldown state: if `sync_charge` opens the circuit, `async_charge` is blocked too, and both count against the same rate limit.
 
 !!! note
     Bulkhead slots and the result cache stay separate per call style. Sync functions share them with other sync functions, async functions with other async functions. Sharing a cache means sharing its `max_size` and `ttl`: every function keeps its own cached results, so two functions called with the same arguments never read each other's entries.
 
 To share state between **processes** as well, add a `SharedStateConfig` to the registered config. See [Shared State](shared-state.md).
+
+## Related pages
+
+- [One breaker for several functions, as with a shared pybreaker instance](../migration/from-pybreaker.md#one-breaker-for-several-functions)
+- [Resilience4j's `CircuitBreakerRegistry` vs `ResilienceRegistry`](../getting-started/resilience4j-python.md#circuitbreakerregistry-vs-resilienceregistry)

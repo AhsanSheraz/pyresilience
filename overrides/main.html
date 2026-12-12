@@ -1,0 +1,57 @@
+{% extends "base.html" %}
+
+{#- Social cards (Open Graph, Twitter) on every page, and JSON-LD on the home page. -#}
+{% block extrahead %}
+  {%- set og_title = config.site_name -%}
+  {%- if page and page.meta and page.meta.title -%}
+    {%- set og_title = page.meta.title ~ " - " ~ config.site_name -%}
+  {%- elif page and page.title and not page.is_homepage -%}
+    {%- set og_title = (page.title | striptags) ~ " - " ~ config.site_name -%}
+  {%- endif -%}
+  {%- set og_description = config.site_description -%}
+  {%- if page and page.meta and page.meta.description -%}
+    {%- set og_description = page.meta.description -%}
+  {%- endif -%}
+  {%- set og_image = config.site_url ~ "assets/social-card.png" %}
+  <meta property="og:type" content="website">
+  <meta property="og:site_name" content="{{ config.site_name }}">
+  <meta property="og:title" content="{{ og_title }}">
+  <meta property="og:description" content="{{ og_description }}">
+  {%- if page and page.canonical_url %}
+  <meta property="og:url" content="{{ page.canonical_url }}">
+  {%- endif %}
+  <meta property="og:image" content="{{ og_image }}">
+  <meta property="og:image:width" content="1280">
+  <meta property="og:image:height" content="640">
+  <meta property="og:image:alt" content="pyresilience: Python's Resilience4j. Retry, circuit breaker, timeout, fallback, bulkhead, rate limiter and cache in one decorator.">
+  <meta name="twitter:card" content="summary_large_image">
+  <meta name="twitter:title" content="{{ og_title }}">
+  <meta name="twitter:description" content="{{ og_description }}">
+  <meta name="twitter:image" content="{{ og_image }}">
+  {#- Search Console / Bing Webmaster ownership checks: set the codes under extra: in mkdocs.yml. #}
+  {%- if config.extra.google_site_verification %}
+  <meta name="google-site-verification" content="{{ config.extra.google_site_verification }}">
+  {%- endif %}
+  {%- if config.extra.bing_site_verification %}
+  <meta name="msvalidate.01" content="{{ config.extra.bing_site_verification }}">
+  {%- endif %}
+  {%- if page and page.is_homepage %}
+  <script type="application/ld+json">
+  {
+    "@context": "https://schema.org",
+    "@type": "SoftwareSourceCode",
+    "name": "pyresilience",
+    "alternateName": "Python's Resilience4j",
+    "description": {{ og_description | tojson }},
+    "url": {{ config.site_url | tojson }},
+    "codeRepository": "https://github.com/AhsanSheraz/pyresilience",
+    "programmingLanguage": "Python",
+    "runtimePlatform": "Python 3.9+",
+    "license": "https://opensource.org/licenses/MIT",
+    "keywords": "retry, exponential backoff, circuit breaker, timeout, fallback, bulkhead, rate limiter, cache, asyncio, resilience4j",
+    "author": {"@type": "Person", "name": {{ config.site_author | tojson }}},
+    "sameAs": ["https://pypi.org/project/pyresilience/", "https://github.com/AhsanSheraz/pyresilience"]
+  }
+  </script>
+  {%- endif %}
+{% endblock %}

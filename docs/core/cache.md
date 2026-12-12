@@ -1,6 +1,11 @@
-# Cache
+---
+title: "Python TTL Cache Decorator with Stampede Protection"
+description: "Cache successful Python function results with a TTL and LRU limit; concurrent callers of an expired key share one computation instead of stampeding the backend."
+---
 
-The cache pattern stores successful function results and returns them on subsequent calls with the same arguments, avoiding redundant calls to slow backends.
+# Cache with TTL and Stampede Protection
+
+pyresilience provides a Python TTL cache decorator for sync and asyncio functions: `@resilient(cache=CacheConfig(ttl=...))`, with LRU eviction and stampede protection. The cache pattern stores successful function results and returns them on subsequent calls with the same arguments, avoiding redundant calls to slow backends.
 
 ## Concepts
 
@@ -34,7 +39,10 @@ These are not stored:
 - **Errors.** A call that raises stores nothing.
 - **Rejected calls.** A call rejected by the circuit breaker, rate limiter or bulkhead does not run the function, so nothing is stored, also when a fallback answers it.
 
+Before 0.5.1, fallback values and results rejected by `retry_on_result` were cached as well.
+
 ```python
+import requests
 from pyresilience import resilient, CacheConfig, FallbackConfig
 
 @resilient(
@@ -62,7 +70,7 @@ config = CacheConfig(
 
 | Parameter | Type | Default | Description |
 |-----------|------|---------|-------------|
-| `max_size` | `int` | `256` | Maximum number of cached entries. Oldest entries are evicted (LRU). |
+| `max_size` | `int` | `256` | Maximum number of cached entries. When the cache is full, the least recently used entry is evicted. |
 | `ttl` | `float` | `300.0` | Time-to-live in seconds. `0` means entries never expire. |
 
 ## Usage
@@ -70,6 +78,7 @@ config = CacheConfig(
 ### Basic Caching
 
 ```python
+import requests
 from pyresilience import resilient, CacheConfig
 
 @resilient(cache=CacheConfig(max_size=100, ttl=60.0))
@@ -86,6 +95,8 @@ get_user(99)  # Different args, calls API
 Cache keys are generated from function arguments automatically:
 
 ```python
+from pyresilience import resilient, CacheConfig
+
 @resilient(cache=CacheConfig())
 def search(query: str, page: int = 1) -> list:
     return api.search(query, page)
@@ -94,7 +105,9 @@ search("python", page=1)  # Cached separately from:
 search("python", page=2)  # Different key due to different args
 ```
 
-A function decorated with `@resilient` has a cache of its own. Some caches serve several functions: functions registered under one [registry](../advanced/registry.md) name, and functions called through one FastAPI `ResilientDependency` or one Flask `Resilience` extension. There the function is part of the key as well, so each function keeps its own results. They share the cache's `max_size` and `ttl`, not its entries.
+The key is built from the arguments as they are passed. Defaults are not filled in, and a positional argument is not matched to its keyword: `search("python")`, `search("python", 1)` and `search("python", page=1)` are three different keys. Call a cached function the same way everywhere.
+
+A function decorated with `@resilient` has a cache of its own. Some caches serve several functions: functions registered under one [registry](../advanced/registry.md) name, and functions called through one FastAPI `ResilientDependency` or one Flask `Resilience` extension. There the function is part of the key as well (since 0.5.1), so each function keeps its own results. They share the cache's `max_size` and `ttl`, not its entries.
 
 !!! note "Shared caches identify a function by the object"
     In a shared cache, a callable that is created for each call is a new function every time and is never served from the cache: a `lambda`, a `functools.partial`, and also a method of an object that is built per request. `resilience.call(repo.get_user, 42)` is cached per `repo` object, as with `functools.lru_cache` on a method. Such entries stay until `max_size` pushes them out. Pass a module-level function, or keep the object.
@@ -106,6 +119,8 @@ A function decorated with `@resilient` has a cache of its own. Some caches serve
 For data that rarely changes:
 
 ```python
+from pyresilience import resilient, CacheConfig
+
 @resilient(cache=CacheConfig(max_size=1000, ttl=0))
 def get_config(key: str) -> str:
     return config_service.get(key)
@@ -116,6 +131,8 @@ With `ttl=0`, entries never expire (only evicted by LRU when `max_size` is reach
 ### Short TTL for Real-Time Data
 
 ```python
+from pyresilience import resilient, CacheConfig
+
 @resilient(cache=CacheConfig(max_size=50, ttl=5.0))
 def get_stock_price(symbol: str) -> float:
     return market_api.get_price(symbol)
@@ -126,6 +143,11 @@ def get_stock_price(symbol: str) -> float:
 Cache prevents redundant calls even when the service is healthy. If the cache misses, other patterns protect the call:
 
 ```python
+import requests
+from pyresilience import (
+    resilient, CacheConfig, CircuitBreakerConfig, RetryConfig, TimeoutConfig,
+)
+
 @resilient(
     cache=CacheConfig(max_size=256, ttl=300.0),
     retry=RetryConfig(max_attempts=3),
@@ -139,6 +161,9 @@ def get_product(product_id: int) -> dict:
 ### Async Caching
 
 ```python
+import aiohttp
+from pyresilience import resilient, CacheConfig
+
 @resilient(cache=CacheConfig(max_size=100, ttl=60.0))
 async def async_get_user(user_id: int) -> dict:
     async with aiohttp.ClientSession() as session:
@@ -152,7 +177,7 @@ When a cache key expires under high concurrency, many threads or coroutines may 
 
 It also holds while calls fail. Callers of one key keep sharing one lock, so a failing key is still computed by one caller at a time.
 
-For async functions the lock belongs to the running event loop. Callers on one event loop share it. Callers on different event loops, for example one `asyncio.run()` per thread, do not wait for each other, and each loop computes the value once.
+Async functions have stampede protection since 0.5.1. For them the lock belongs to the running event loop. Callers on one event loop share it. Callers on different event loops, for example one `asyncio.run()` per thread, do not wait for each other, and each loop computes the value once.
 
 A cached function can call itself with the same arguments. The inner call runs without the key lock, and the result of the outer call is the one that stays cached.
 
@@ -166,6 +191,8 @@ No configuration is needed — stampede prevention is always active.
 | `EventType.CACHE_MISS` | No cached result found, executing the function |
 
 ```python
+from pyresilience import EventType
+
 def on_event(event):
     if event.event_type == EventType.CACHE_HIT:
         print(f"Cache hit for {event.function_name}")
@@ -203,6 +230,11 @@ cache.clear()
 `get_key_lock(key)` returns the per-key lock that the decorator uses for stampede prevention. It counts the caller, so give the lock back with `release_key_lock(key, lock)`, not with `lock.release()`. A lock that is not given back this way stays in the cache until `clear()`.
 
 ```python
+from pyresilience import ResultCache, CacheConfig
+
+cache = ResultCache(CacheConfig(max_size=100, ttl=60.0))
+key = ResultCache.make_key("user", 42)
+
 lock = cache.get_key_lock(key)   # counts this caller
 try:
     lock.acquire()               # one caller per key at a time
@@ -218,10 +250,18 @@ finally:
 Monitor cache effectiveness:
 
 ```python
-cache = ResultCache(CacheConfig(max_size=100, ttl=60.0))
+from pyresilience import ResultCache, CacheConfig
 
-# After some usage:
+cache = ResultCache(CacheConfig(max_size=100, ttl=60.0))
+key = ResultCache.make_key("user", 42)
+
+cache.get(key)                     # miss
+cache.put(key, {"name": "Alice"})
+cache.get(key)                     # hit
+
 stats = cache.stats
-print(f"Hit rate: {stats['hit_rate']:.1%}")  # "Hit rate: 85.0%"
-print(f"Size: {stats['size']}/{stats['max_size']}")  # "Size: 42/100"
+print(f"Hit rate: {stats['hit_rate']:.1%}")  # "Hit rate: 50.0%"
+print(f"Size: {stats['size']}/{stats['max_size']}")  # "Size: 1/100"
 ```
+
+The cache that `@resilient` builds for a function is internal; these statistics are available on a `ResultCache` you create.

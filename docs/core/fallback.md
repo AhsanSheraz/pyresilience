@@ -1,6 +1,11 @@
-# Fallback
+---
+title: "Fallback in Python: Defaults and Provider Failover"
+description: "Return a default value or fail over to another provider when a Python call fails: alternatives run in order, and a cooldown skips a provider that is down."
+---
 
-The fallback pattern decides what a caller gets when the protected call cannot succeed: a default value, the answer of another provider, or the original error.
+# Fallback and Provider Failover
+
+pyresilience adds fallback to Python functions, sync and asyncio, with `@resilient(fallback=FallbackConfig(...))`. The fallback pattern decides what a caller gets when the protected call cannot succeed: a default value, the answer of another provider, or the original error. Alternatives (provider failover) and cooldown require pyresilience 0.5.0 or later.
 
 ## Concepts
 
@@ -56,13 +61,17 @@ config = FallbackConfig(
 | `cooldown` | `float` | `0.0` | Seconds a target is skipped after `cooldown_threshold` consecutive failures. `0` disables cooldown |
 | `cooldown_threshold` | `int` | `1` | Consecutive failures that start a cooldown |
 
-Rejections raised by pyresilience itself (`CircuitOpenError`, `RateLimitExceededError`, `BulkheadFullError`) always start the chain, whatever `fallback_on` says. Errors listed in `RetryConfig.ignore_on` never do: they are raised immediately.
+A rejection before the function runs (`CircuitOpenError`, `RateLimitExceededError`, `BulkheadFullError`) always starts the chain, whatever `fallback_on` says. With alternatives or a cooldown, so do rejections between retries. With a handler alone, two rejections between retries behave differently: a circuit that opens between retries raises `CircuitOpenError` unless `fallback_on` matches it, and a bulkhead slot that cannot be taken back after a retry wait raises `BulkheadFullError`. Errors listed in `RetryConfig.ignore_on` never start the chain: they are raised immediately.
+
+!!! warning "`FallbackConfig()` without a handler"
+    With no handler and no alternative, errors of the function are raised as usual, but a call rejected before it runs returns `None` (pyresilience 0.5.1). Leave `fallback` unset if rejections should be raised.
 
 ## Usage
 
 ### Static Value or Handler
 
 ```python
+import requests
 from pyresilience import resilient, FallbackConfig
 
 @resilient(fallback=FallbackConfig(handler={"items": [], "stale": True}))
@@ -98,13 +107,18 @@ def ask(prompt: str, *, max_tokens: int = 256) -> str:
     return primary_client.complete(prompt, max_tokens=max_tokens)
 ```
 
-`ask("hello", max_tokens=100)` retries the primary twice, then calls `ask_backup_model("hello", max_tokens=100)`, then `ask_small_model(...)`, and finally returns the handler value.
+`ask("hello", max_tokens=100)` calls the primary twice (one retry), then calls `ask_backup_model("hello", max_tokens=100)`, then `ask_small_model(...)`, and finally returns the handler value.
 
 An alternative can be decorated with `@resilient` itself, which gives it its own retry, timeout or circuit breaker.
 
 ### Cooldown: Stop Calling a Provider That Is Down
 
 ```python
+from pyresilience import resilient, FallbackConfig
+
+def ask_backup_model(prompt: str) -> str:
+    return backup_client.complete(prompt)
+
 @resilient(
     fallback=FallbackConfig(
         alternatives=[ask_backup_model],
@@ -124,6 +138,8 @@ def ask(prompt: str) -> str:
 Cooldown also works with a handler alone:
 
 ```python
+from pyresilience import resilient, FallbackConfig
+
 @resilient(fallback=FallbackConfig(handler=load_cached_answer, cooldown=10.0))
 def fetch_live(key: str) -> dict: ...
 ```
@@ -133,6 +149,8 @@ def fetch_live(key: str) -> dict: ...
 Use async alternatives and handlers with async functions (sync ones are accepted too). For an async function, whatever awaitable the handler returns is awaited: an `async def` handler, a sync handler that returns a coroutine (`lambda exc: backup()`) or an object with an async `__call__`. A sync function needs sync alternatives: an alternative that returns an awaitable raises `TypeError`.
 
 ```python
+from pyresilience import resilient, FallbackConfig
+
 async def ask_backup_model(prompt: str) -> str:
     return await backup_client.complete(prompt)
 
@@ -168,3 +186,7 @@ With alternatives or a cooldown configured, a failing call emits `FAILURE` for t
 - Alternatives run outside the timeout and the overall deadline of the decorated function. Decorate an alternative with `@resilient(timeout=...)` to bound it.
 - Local rejections (rate limit, bulkhead, open circuit) count toward the failure streak like errors of the function do. With `cooldown_threshold=1`, one rejected call starts a cooldown.
 - Cooldown state lives in the process. Under a [registry](../advanced/registry.md) name it is shared by sync and async functions.
+
+## Related pages
+
+- [Fall back from OpenAI to Anthropic](../guides/llm-rate-limits.md#how-do-i-fall-back-to-another-llm-provider)

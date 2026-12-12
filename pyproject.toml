@@ -5,7 +5,7 @@ build-backend = "hatchling.build"
 [project]
 name = "pyresilience"
 version = "0.5.1"
-description = "Unified resilience patterns for Python — retry, circuit breaker, timeout, fallback, bulkhead, rate limiter, and cache in one decorator."
+description = "Python's Resilience4j: retry with exponential backoff, circuit breaker, timeout, fallback, bulkhead, rate limiter and cache in one decorator. Sync and asyncio, zero dependencies, HTTP 429 and LLM API aware."
 readme = "README.md"
 license = "MIT"
 requires-python = ">=3.9"
@@ -16,7 +16,9 @@ keywords = [
     "python", "resilience", "retry", "circuit-breaker", "timeout",
     "fallback", "bulkhead", "fault-tolerance", "decorator", "async",
     "reliability", "microservices", "distributed-systems",
-    "rate-limiter", "llm",
+    "rate-limiter", "llm", "resilience4j", "exponential-backoff",
+    "rate-limiting", "throttling", "asyncio", "http-429", "retry-after",
+    "concurrency-limit", "openai", "anthropic",
 ]
 classifiers = [
     "Development Status :: 5 - Production/Stable",

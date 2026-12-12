@@ -1,12 +1,15 @@
 site_name: pyresilience
-site_url: https://pyresilience.readthedocs.io/
-site_description: "Unified resilience patterns for Python — Python's Resilience4j"
+# Canonical URLs and sitemap entries. Read the Docs serves /en/latest/ (the default version);
+# a site root here produced canonical links that returned 404.
+site_url: https://pyresilience.readthedocs.io/en/latest/
+site_description: "pyresilience is Python's Resilience4j: retry, circuit breaker, timeout, fallback, bulkhead, rate limiter and cache in one decorator for sync and asyncio code."
 site_author: Ahsan Sheraz
 repo_url: https://github.com/AhsanSheraz/pyresilience
 repo_name: AhsanSheraz/pyresilience
 
 theme:
   name: material
+  custom_dir: overrides
   palette:
     - scheme: default
       primary: deep-purple
@@ -30,20 +33,37 @@ theme:
     - search.highlight
     - toc.follow
 
+hooks:
+  - hooks/llms_full.py
+
+extra:
+  # Paste the codes from Google Search Console and Bing Webmaster Tools (HTML tag method).
+  google_site_verification: ""
+  bing_site_verification: ""
+
 nav:
   - Home: index.md
   - Getting Started:
       - Installation: getting-started/installation.md
       - Quick Start: getting-started/quickstart.md
       - Comparison: getting-started/comparison.md
+      - Resilience4j for Python: getting-started/resilience4j-python.md
+      - FAQ: faq.md
   - Core Modules:
-      - CircuitBreaker: core/circuitbreaker.md
+      - Circuit Breaker: core/circuitbreaker.md
       - Retry: core/retry.md
       - Bulkhead: core/bulkhead.md
-      - TimeLimiter: core/timelimiter.md
-      - RateLimiter: core/ratelimiter.md
+      - Timeout: core/timelimiter.md
+      - Rate Limiter: core/ratelimiter.md
       - Cache: core/cache.md
       - Fallback: core/fallback.md
+  - Guides:
+      - Retry on HTTP 429: guides/retry-http-429.md
+      - LLM Rate Limits and Fallback: guides/llm-rate-limits.md
+  - Migration:
+      - From tenacity: migration/from-tenacity.md
+      - From backoff: migration/from-backoff.md
+      - From pybreaker: migration/from-pybreaker.md
   - Advanced:
       - Registry: advanced/registry.md
       - Shared State: advanced/shared-state.md

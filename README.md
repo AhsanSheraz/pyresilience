@@ -12,7 +12,7 @@
 
 **All resilience patterns. One decorator. Zero dependencies.**
 
-Inspired by Java's [Resilience4j](https://resilience4j.readme.io/). Stop juggling `tenacity` for retries, `pybreaker` for circuit breakers, and custom code for everything else. pyresilience gives you retry, circuit breaker, timeout, fallback, bulkhead, rate limiter, and cache — all through a single `@resilient()` decorator that works with both sync and async functions.
+pyresilience is Python's [Resilience4j](https://resilience4j.readme.io/): retry with exponential backoff, circuit breaker, timeout, fallback, bulkhead, rate limiter and cache, all through a single `@resilient()` decorator that works with both sync and asyncio functions. Stop juggling `tenacity` for retries, `pybreaker` for circuit breakers, and custom code for everything else.
 
 ---
 
@@ -306,7 +306,7 @@ shutdown(wait=True, timeout=30)  # Wait up to 30s for in-flight calls to complet
 
 ## Performance
 
-Benchmarked against tenacity, backoff, stamina, and pybreaker on macOS (Apple Silicon). Full benchmark code in [`benchmarks/`](benchmarks/).
+Benchmarked against tenacity, backoff, stamina, and pybreaker on macOS (Apple Silicon). Full benchmark code in [`benchmarks/`](https://github.com/AhsanSheraz/pyresilience/tree/main/benchmarks).
 
 ### Decorator Overhead (no-op function, 100k calls)
 
@@ -362,7 +362,7 @@ Benchmarked against tenacity, backoff, stamina, and pybreaker on macOS (Apple Si
 
 ### New in 0.5.0: Feature Overhead
 
-Cost of one successful decorated call with the 0.5.0 features, from [`benchmarks/bench_new_features.py`](benchmarks/bench_new_features.py). Measured on Windows 11 (x86-64), minimum of 7 runs; a different machine than the tables above, so compare within this table only.
+Cost of one successful decorated call with the 0.5.0 features, from [`benchmarks/bench_new_features.py`](https://github.com/AhsanSheraz/pyresilience/blob/main/benchmarks/bench_new_features.py). Measured on Windows 11 (x86-64), minimum of 7 runs; a different machine than the tables above, so compare within this table only.
 
 | Configuration | Python 3.14 | Python 3.15 |
 |---------------|------------:|------------:|
@@ -391,29 +391,47 @@ The existing hot paths are unchanged: `benchmarks/bench_compare.py` (working tre
 | Retry | Yes | Yes | - | Yes | Yes |
 | Circuit Breaker | Yes | - | Yes | - | - |
 | Timeout | Yes | - | - | - | - |
-| Fallback | Yes | - | - | - | - |
+| Fallback | Yes | After retries run out | - | - | - |
 | Bulkhead | Yes | - | - | - | - |
 | Rate Limiter | Yes | - | - | - | - |
 | Cache | Yes | - | - | - | - |
 | Retry Budget | Yes | - | - | - | - |
-| 429 + Retry-After handling | Yes | - | - | - | - |
-| Per-attempt timeout + overall deadline | Yes | - | - | - | - |
+| 429 + Retry-After handling | Yes | You parse the header | - | You parse the header | You parse the header |
+| Per-attempt timeout + overall deadline | Yes | Deadline between attempts | - | Deadline between attempts | Deadline between attempts |
 | Token-aware, multi-limit rate limiting | Yes | - | - | - | - |
 | Fallback to alternatives with cooldown | Yes | - | - | - | - |
-| Shared state across processes | Yes | - | Breaker only | - | - |
+| Shared state across processes | Breaker, rate limits, retry budget | - | Breaker only | - | - |
 | Context Propagation | Yes | - | - | - | - |
 | Health Check | Yes | - | - | - | - |
-| Prometheus | Yes | - | - | - | - |
+| Prometheus | Yes | - | - | - | Retry counter |
 | OpenTelemetry | Yes | - | - | - | - |
-| Unified API | Yes | - | - | - | - |
-| Zero Dependencies | Yes | Yes | - | - | - |
-| Async | Yes | Yes | - | Yes | Yes |
+| Several patterns in one decorator | Yes | - | - | - | - |
+| Zero Dependencies | Yes | Yes | Yes | Yes | - (needs tenacity) |
+| Async | Yes | Yes | Tornado only | Yes | Yes |
+| Minimum Python | 3.9 | 3.10 | 3.9 | 3.7 | 3.11 |
+| Status | Active | Active | Active | Archived | Active |
 
-*Comparison reflects built-in capabilities and unified API model, not every possible custom composition.*
+*Checked in December 2026 against the installed source and PyPI metadata of tenacity 9.2.1, pybreaker 1.4.1, backoff 2.2.1 (GitHub repository archived, last push May 2024) and stamina 26.2.0. "You parse the header": the library accepts a wait computed from the error (`wait_exception`, `backoff.runtime`, a stamina `on` hook or `TryAgain(after=...)`), but reading `Retry-After` is your code. "Deadline between attempts": the time limit is checked only between attempts, so a running attempt is never interrupted. pybreaker's async support needs Tornado; a plain `async def` is not tracked. Prometheus support needs `prometheus-client` installed. Details and sources: [Python resilience libraries compared](https://pyresilience.readthedocs.io/en/latest/getting-started/comparison/).*
+
+## Migrating from tenacity, backoff or pybreaker
+
+`backoff` is archived on GitHub and has had no commits since May 2024. These guides map each library's options to pyresilience, with before/after code:
+
+- [Migrating from backoff](https://pyresilience.readthedocs.io/en/latest/migration/from-backoff/)
+- [Migrating from tenacity](https://pyresilience.readthedocs.io/en/latest/migration/from-tenacity/)
+- [Migrating from pybreaker or circuitbreaker](https://pyresilience.readthedocs.io/en/latest/migration/from-pybreaker/)
+
+Coming from Java or .NET? See [Resilience4j for Python](https://pyresilience.readthedocs.io/en/latest/getting-started/resilience4j-python/).
 
 ## Documentation
 
-Full guides, API reference, and examples at **[pyresilience.readthedocs.io](https://pyresilience.readthedocs.io/)**.
+Full guides, API reference, and examples at **[pyresilience.readthedocs.io](https://pyresilience.readthedocs.io/)**. Task guides:
+
+- [Retry on HTTP 429 and honor Retry-After (requests, httpx, aiohttp, OpenAI, Anthropic)](https://pyresilience.readthedocs.io/en/latest/guides/retry-http-429/)
+- [Rate-limit OpenAI and Anthropic calls by requests and tokens per minute](https://pyresilience.readthedocs.io/en/latest/guides/llm-rate-limits/)
+- [FAQ](https://pyresilience.readthedocs.io/en/latest/faq/)
+
+For AI coding agents: [llms.txt](https://pyresilience.readthedocs.io/llms.txt) indexes the docs, and [skills/pyresilience](https://github.com/AhsanSheraz/pyresilience/blob/main/skills/pyresilience/SKILL.md) is an Agent Skill.
 
 ## License
 
