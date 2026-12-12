@@ -1,6 +1,11 @@
-# Combining Patterns
+---
+title: "Combine Retry, Circuit Breaker and Timeout in Python"
+description: "How pyresilience runs cache, circuit breaker, rate limiter, bulkhead, retry, timeout and fallback in one Python decorator: the fixed order and common setups."
+---
 
-One of pyresilience's key advantages is combining multiple resilience patterns in a single decorator with a well-defined execution order.
+# Combining Resilience Patterns
+
+pyresilience combines retry, circuit breaker, timeout, rate limiter, bulkhead, cache and fallback in a single Python decorator, and runs them in a fixed, well-defined order.
 
 ## Execution Order
 
@@ -30,10 +35,10 @@ Incoming call
      slot acquired
      |
      v
- [5. Retry Loop]
+ [5. Retry Loop] ──── retries exhausted? ──> fallback / raise
      |
      v
- [6. Timeout] ──── exceeded? ──> TimeoutError (may retry)
+ [6. Timeout] ──── exceeded? ──> ResilienceTimeoutError (may retry)
      |
      v
  [7. Function Call]
@@ -59,6 +64,11 @@ Incoming call
 ### HTTP API Client
 
 ```python
+import requests
+from pyresilience import (
+    resilient, CircuitBreakerConfig, FallbackConfig, RetryConfig, TimeoutConfig,
+)
+
 @resilient(
     retry=RetryConfig(max_attempts=3, delay=0.5, backoff_factor=2.0),
     timeout=TimeoutConfig(seconds=10),
@@ -72,6 +82,10 @@ def call_api(endpoint: str) -> dict:
 ### Database with Connection Protection
 
 ```python
+from pyresilience import (
+    resilient, BulkheadConfig, CircuitBreakerConfig, RetryConfig, TimeoutConfig,
+)
+
 @resilient(
     retry=RetryConfig(max_attempts=2, delay=1.0),
     timeout=TimeoutConfig(seconds=30),
@@ -85,6 +99,11 @@ def query_db(sql: str) -> list:
 ### Rate-Limited External API
 
 ```python
+import aiohttp
+from pyresilience import (
+    resilient, CircuitBreakerConfig, RateLimiterConfig, RetryConfig, TimeoutConfig,
+)
+
 @resilient(
     retry=RetryConfig(max_attempts=3),
     timeout=TimeoutConfig(seconds=15),
@@ -100,6 +119,11 @@ async def call_third_party_api(query: str) -> dict:
 ### Cached + Protected Reads
 
 ```python
+import requests
+from pyresilience import (
+    resilient, CacheConfig, CircuitBreakerConfig, RetryConfig, TimeoutConfig,
+)
+
 @resilient(
     cache=CacheConfig(max_size=1000, ttl=300.0),
     retry=RetryConfig(max_attempts=2),
@@ -115,6 +139,20 @@ def get_product(product_id: int) -> dict:
 All patterns enabled:
 
 ```python
+import requests
+from pyresilience import (
+    resilient,
+    BulkheadConfig,
+    CacheConfig,
+    CircuitBreakerConfig,
+    FallbackConfig,
+    JsonEventLogger,
+    MetricsCollector,
+    RateLimiterConfig,
+    RetryConfig,
+    TimeoutConfig,
+)
+
 @resilient(
     cache=CacheConfig(max_size=256, ttl=300.0),
     retry=RetryConfig(max_attempts=3, delay=0.5, backoff_factor=2.0, jitter=True),
@@ -122,7 +160,7 @@ All patterns enabled:
     circuit_breaker=CircuitBreakerConfig(failure_threshold=5, recovery_timeout=30),
     rate_limiter=RateLimiterConfig(max_calls=100, period=60.0),
     bulkhead=BulkheadConfig(max_concurrent=20),
-    fallback=FallbackConfig(handler=lambda e: None),
+    fallback=FallbackConfig(handler=lambda e: {"status": "unavailable"}),
     listeners=[JsonEventLogger(), MetricsCollector()],
 )
 def mission_critical_call(request_id: str) -> dict:
@@ -138,28 +176,37 @@ The fallback is checked when:
 - The **bulkhead** is full
 - All **retries** are exhausted
 - The overall **deadline** (`total_seconds`) is spent
-- A non-retryable exception occurs
+- A non-retryable exception occurs, unless it is listed in `RetryConfig.ignore_on`
+
+The error must match `fallback_on`, except for a rejection before the function runs, which always reaches the fallback.
 
 A fallback can be a value, a handler, or a list of alternatives that receive the original
 arguments, with an optional cooldown for targets that keep failing. See [Fallback](../core/fallback.md).
 
 ### Default Constructor
 
-`FallbackConfig()` works without arguments. When `handler=None`, `fallback_on` is auto-cleared to `()`, so no exceptions are silently swallowed:
+`FallbackConfig()` works without arguments. With no handler and no alternative, `fallback_on` is cleared to `()`, so errors of the function are raised instead of being turned into `None`:
 
 ```python
-# Safe — no fallback is actually triggered (fallback_on is empty)
+from pyresilience import resilient, FallbackConfig
+
+# Errors of my_func are raised: fallback_on is empty
 @resilient(fallback=FallbackConfig())
 def my_func(): ...
 ```
 
+A call rejected by a circuit breaker, rate limiter or bulkhead is different: with `FallbackConfig()` it returns `None` (pyresilience 0.5.1). Leave `fallback` unset when you combine those patterns without a handler.
+
 ### Sync Fallback
 
 ```python
+import requests
 from pyresilience import (
+    resilient,
+    BulkheadConfig,
+    CircuitBreakerConfig,
     FallbackConfig,
-    BulkheadFullError,
-    RateLimitExceededError,
+    RateLimiterConfig,
 )
 
 @resilient(
@@ -167,8 +214,9 @@ from pyresilience import (
     rate_limiter=RateLimiterConfig(max_calls=10, period=1.0),
     bulkhead=BulkheadConfig(max_concurrent=5),
     fallback=FallbackConfig(
+        # e is CircuitOpenError, RateLimitExceededError or BulkheadFullError for a
+        # rejected call, or the error the function raised
         handler=lambda e: {"status": "degraded", "reason": type(e).__name__},
-        fallback_on=(Exception, BulkheadFullError, RateLimitExceededError),
     ),
 )
 def resilient_call() -> dict:
@@ -180,6 +228,9 @@ def resilient_call() -> dict:
 The fallback handler can be an async function when used with async decorated functions. pyresilience awaits whatever the handler returns when it is awaitable, so a sync handler that returns a coroutine (`lambda exc: backup()`) works as well:
 
 ```python
+import aiohttp
+from pyresilience import resilient, FallbackConfig, RetryConfig
+
 async def fetch_from_backup(exc: Exception) -> dict:
     async with aiohttp.ClientSession() as session:
         async with session.get("https://backup-api.example.com/data") as resp:
@@ -234,4 +285,8 @@ Attempt 2: [──── 10s timeout ────] TIMEOUT
 Attempt 3: [── 3s ──] SUCCESS
 ```
 
-Total worst case: `max_attempts * timeout + (max_attempts - 1) * max_delay`
+Without `total_seconds`, the worst case is `max_attempts × seconds` plus the waits between attempts. The wait after attempt n is at most `min(delay × backoff_factor^(n-1), max_delay)`: jitter only shortens it, and a `delay_func` can ask for up to `max_delay`. For example, `RetryConfig(max_attempts=3, delay=1.0)` with `TimeoutConfig(seconds=10)` can take 10 + 1 + 10 + 2 + 10 = 33 seconds. To cap the whole call, set `TimeoutConfig(total_seconds=...)`; see [Timeout](../core/timelimiter.md).
+
+## Related pages
+
+- [How this order compares with Resilience4j's aspect order](../getting-started/resilience4j-python.md#how-does-call-order-compare-with-resilience4js-aspect-order)

@@ -1,4 +1,11 @@
-# Changelog
+---
+title: "pyresilience Changelog and Release Notes"
+description: "Release notes for every pyresilience version, newest first: new features, behavior changes, bug fixes and performance work in each release since 0.1.0."
+---
+
+# pyresilience Changelog
+
+Release notes for each pyresilience version, newest first.
 
 ## v0.5.1 (2026-11-29)
 

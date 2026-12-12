@@ -1,23 +1,32 @@
-# Observability
+---
+title: "Log and Monitor Retries and Circuit Breakers in Python"
+description: "Log and measure every retry, timeout and circuit breaker change in Python: JSON logs, metrics, OpenTelemetry span events, Prometheus and health checks."
+---
 
-pyresilience provides a unified event system for monitoring all resilience patterns. Every retry, timeout, circuit state change, and rejection emits an event that you can observe, log, and measure.
+# Observability: Logs, Metrics and Tracing
+
+pyresilience provides a unified event system for monitoring all resilience patterns in Python. Every retry, timeout, circuit state change, and rejection emits an event that you can log as JSON, count as metrics, export to Prometheus or attach to OpenTelemetry spans as span events.
 
 ## Event System
 
 Every resilience action emits a `ResilienceEvent`:
 
 ```python
-from pyresilience import ResilienceEvent, EventType
+# How pyresilience defines it (for reference: import it, do not redefine it)
+from dataclasses import dataclass
+from typing import Any, Optional
+
+from pyresilience import EventType
 
 @dataclass(frozen=True)
 class ResilienceEvent:
-    event_type: EventType        # What happened
-    function_name: str           # Which function
-    attempt: int = 0             # Current attempt number
-    error: BaseException = None  # The exception, if any
-    detail: str = ""             # Additional context
-    context: Optional[dict] = None  # Request-scoped metadata (from resilience_context)
-    duration: Optional[float] = None  # Duration of the successful attempt in seconds (set on SUCCESS events)
+    event_type: EventType                     # What happened
+    function_name: str                        # Which function
+    attempt: int = 0                          # Attempt number, 0 when not tied to an attempt
+    error: Optional[BaseException] = None     # The exception, if any
+    detail: str = ""                          # Additional context
+    context: Optional[dict[str, Any]] = None  # Request-scoped metadata (from resilience_context)
+    duration: Optional[float] = None          # Seconds of the successful attempt (SUCCESS events)
 ```
 
 ### Event Types
@@ -28,7 +37,7 @@ class ResilienceEvent:
 | `RETRY_EXHAUSTED` | All retry attempts have been used |
 | `TIMEOUT` | A call exceeded its time limit |
 | `CIRCUIT_OPEN` | Circuit breaker opened or rejected a call |
-| `CIRCUIT_HALF_OPEN` | Circuit breaker entered half-open state |
+| `CIRCUIT_HALF_OPEN` | Defined, but not emitted by pyresilience 0.5.1 |
 | `CIRCUIT_CLOSED` | Circuit breaker closed (recovered) |
 | `FALLBACK_USED` | A fallback value was returned |
 | `COOLDOWN` | A fallback target entered cooldown after repeated failures |
@@ -57,6 +66,11 @@ resilience_context.set({"trace_id": "abc-123", "user_id": "u-456"})
 In a web framework, set the context in middleware:
 
 ```python
+from fastapi import FastAPI
+from pyresilience import resilience_context
+
+app = FastAPI()
+
 @app.middleware("http")
 async def add_resilience_context(request, call_next):
     resilience_context.set({
@@ -88,16 +102,21 @@ def my_function():
 You can attach multiple listeners:
 
 ```python
+from pyresilience import JsonEventLogger, MetricsCollector, RetryConfig, resilient
+
+def alert(event):
+    ...  # notify someone
+
 @resilient(
     retry=RetryConfig(max_attempts=3),
-    listeners=[logger, metrics, alerter],
+    listeners=[JsonEventLogger(), MetricsCollector(), alert],
 )
 def critical_function():
     ...
 ```
 
 !!! note
-    Listener exceptions are logged as warnings (via `logging.warning()`) to prevent broken observability from being silently swallowed, while still protecting the application from listener failures.
+    An exception raised by a listener does not reach the caller. It is logged as a warning, with its traceback, on the `pyresilience` logger.
 
 ## JsonEventLogger
 
@@ -113,28 +132,32 @@ def my_function():
     return do_work()
 ```
 
-Output:
+Output, one line per event:
 
 ```json
-{"event_type": "retry", "function_name": "my_function", "attempt": 1, "detail": "retrying in 1.00s", "error_type": "ConnectionError", "error_message": "Connection refused"}
-{"event_type": "success", "function_name": "my_function", "attempt": 2}
+{"event": "retry", "function": "my_function", "timestamp": 1765432100.12, "attempt": 1, "error_type": "ConnectionError", "error_message": "Connection refused", "detail": "retrying in 0.73s"}
+{"event": "success", "function": "my_function", "timestamp": 1765432100.86, "attempt": 2}
 ```
+
+`attempt`, `error_type`, `error_message` and `detail` appear when they are set, and `context` when `resilience_context` is set. The lines go to the `pyresilience` logger at level `INFO`, so configure logging to see them, for example with `logging.basicConfig(level=logging.INFO)`.
 
 ### Custom Logger
 
 ```python
 import logging
+from pyresilience import JsonEventLogger
 
-my_logger = logging.getLogger("resilience")
-json_logger = JsonEventLogger(logger=my_logger, level=logging.WARNING)
+json_logger = JsonEventLogger(logger_name="resilience", level=logging.WARNING)
 ```
+
+The parameters are `logger_name` (default `"pyresilience"`), `level` (default `logging.INFO`) and `include_timestamp` (default `True`).
 
 ### Performance
 
-`JsonEventLogger` automatically uses `orjson` if installed for ~10x faster JSON serialization:
+`JsonEventLogger` uses `orjson` for serialization when it is installed. The orjson project describes its `dumps()` as about 10x as fast as the standard `json` module:
 
 ```bash
-pip install pyresilience[fast]
+pip install "pyresilience[fast]"
 ```
 
 ## MetricsCollector
@@ -177,6 +200,11 @@ Latency is measured for every call that ends with a `SUCCESS` or `FAILURE` event
 ### Per-Function Metrics
 
 ```python
+from pyresilience import MetricsCollector
+
+metrics = MetricsCollector()
+# ... after some calls of my_function:
+
 # Event counts for one function
 counts = metrics.get_counts("my_function")
 # {"my_function": {"success": 120, "retry": 25, "failure": 5}}
@@ -195,11 +223,13 @@ metrics.reset()
 
 ### Integration with Monitoring Systems
 
-Export metrics to Prometheus, Datadog, etc.:
+Serve the summary from an endpoint of your app (for the Prometheus format, see [Prometheus](#prometheus)):
 
 ```python
+from fastapi import FastAPI
 from pyresilience import MetricsCollector
 
+app = FastAPI()
 metrics = MetricsCollector()
 
 # In your health check / metrics endpoint:
@@ -211,7 +241,12 @@ def get_metrics():
 ## Alerting Example
 
 ```python
-from pyresilience import EventType
+from pyresilience import (
+    resilient, CircuitBreakerConfig, EventType, JsonEventLogger, MetricsCollector,
+)
+
+json_logger = JsonEventLogger()
+metrics = MetricsCollector()
 
 def alert_on_circuit_open(event):
     if event.event_type == EventType.CIRCUIT_OPEN:
@@ -233,9 +268,10 @@ def payment_service():
 
 ## OpenTelemetry
 
-`OpenTelemetryListener` emits spans and attributes for each resilience event, integrating with the OpenTelemetry SDK.
+`OpenTelemetryListener` adds each resilience event as a span event to the span that is current when the event fires, for example the span of an instrumented web request. It does not create spans: with no recording span, the event is dropped.
 
 ```python
+import requests
 from pyresilience import resilient, RetryConfig
 from pyresilience.contrib.otel import OpenTelemetryListener
 
@@ -246,16 +282,17 @@ def call_api():
     return requests.get("https://api.example.com").json()
 ```
 
-Each event creates a span with attributes like `resilience.event_type`, `resilience.function_name`, `resilience.attempt`, and `resilience.context.*` (from `resilience_context`).
+Each span event is named `pyresilience.<event>`, for example `pyresilience.retry`. Its attributes are `pyresilience.event` and `pyresilience.function`, plus `pyresilience.attempt`, `pyresilience.error_type`, `pyresilience.error_message` and `pyresilience.detail` when they are set. Values from `resilience_context` are not exported.
 
 !!! note
     Requires the `opentelemetry-api` package. Install with `pip install opentelemetry-api opentelemetry-sdk`.
 
 ## Prometheus
 
-`PrometheusListener` exports counters and histograms to Prometheus via the official client library.
+`PrometheusListener` records a counter and a histogram with the official `prometheus-client` library.
 
 ```python
+import requests
 from pyresilience import resilient, RetryConfig
 from pyresilience.contrib.prometheus import PrometheusListener
 
@@ -271,47 +308,50 @@ Exported metrics:
 | Metric | Type | Labels | Description |
 |--------|------|--------|-------------|
 | `myapp_events_total` | Counter | `event_type`, `function_name` | Total events by type and function |
-| `myapp_call_duration_seconds` | Histogram | `function_name` | Call duration on SUCCESS events |
+| `myapp_call_duration_seconds` | Histogram | `function_name` | Duration of the successful attempt (SUCCESS events) |
 
-The histogram is only observed when `event.duration` is set (i.e., on SUCCESS events), so it accurately tracks successful call latencies without polluting data with non-call events like retries or circuit opens.
+The histogram measures only the attempt that succeeded, not failed attempts and retry waits before it. For the time of the whole call, retries included, use the `MetricsCollector` latencies.
+
+The metrics are registered in the default `prometheus-client` registry, so create one `PrometheusListener` per namespace and share it. A second one with the same namespace raises `ValueError` (duplicated timeseries).
 
 !!! note
     Requires the `prometheus-client` package. Install with `pip install prometheus-client`.
 
 ## Health Check
 
-`health_check()` returns a summary of resilience state for all registered functions in a registry:
+`health_check()` returns the circuit breaker state and failure count for each name in a registry:
 
 ```python
-from pyresilience import ResilienceRegistry, health_check
+from pyresilience import CircuitBreakerConfig, ResilienceConfig, ResilienceRegistry, health_check
 
 registry = ResilienceRegistry()
-# ... register configs and decorate functions ...
+registry.register("payment-api", ResilienceConfig(circuit_breaker=CircuitBreakerConfig()))
+
+@registry.decorator("payment-api")
+def charge(amount: float) -> dict:
+    ...
 
 status = health_check(registry)
+# {"payment-api": {"circuit_breaker": {"state": "closed", "failure_count": 0}}}
 ```
 
-Returns a dict like:
-
-```python
-{
-    "payment-api": {
-        "circuit_breaker": "closed",
-        "in_flight": 3,
-        "rate_limiter_available": True,
-    },
-    "inventory-service": {
-        "circuit_breaker": "open",
-        "in_flight": 0,
-        "rate_limiter_available": True,
-    },
-}
-```
+A name appears only when its config has a circuit breaker and a function has been decorated with it. Rate limiters, bulkheads and in-flight calls are not reported; `get_in_flight_count()` counts in-flight calls for all functions once `enable_in_flight_tracking()` has been called.
 
 Expose it from your health endpoint:
 
 ```python
+from fastapi import FastAPI
+from pyresilience import ResilienceRegistry, health_check
+
+app = FastAPI()
+registry = ResilienceRegistry()  # the registry your services use
+
 @app.get("/health/resilience")
 def resilience_health():
     return health_check(registry)
 ```
+
+## Related pages
+
+- [Replacing backoff's `on_backoff` and `on_giveup` handlers](../migration/from-backoff.md#handlers-and-logging-on_backoff-on_giveup)
+- [Micrometer vs Prometheus and OpenTelemetry listeners](../getting-started/resilience4j-python.md#micrometer-vs-prometheus-and-opentelemetry-listeners)

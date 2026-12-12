@@ -1,6 +1,11 @@
-# Presets
+---
+title: "Resilience Presets for HTTP, Database and LLM Calls"
+description: "Ready-made pyresilience policies for HTTP APIs, databases, message queues and LLM APIs: tuned retry, timeout and circuit breaker defaults in a single call."
+---
 
-Presets are opinionated default configurations for common integration patterns. Instead of tuning every parameter, pick a preset that matches your use case.
+# Presets: Ready-Made Resilience Policies
+
+pyresilience presets are opinionated default configurations for common integration patterns: `http_policy()`, `db_policy()`, `queue_policy()`, `strict_policy()` and `llm_policy()` each return retry, timeout and circuit breaker settings that you pass to `@resilient(**...)`. Instead of tuning every parameter, pick a preset that matches your use case.
 
 ## Available Presets
 
@@ -9,6 +14,7 @@ Presets are opinionated default configurations for common integration patterns. 
 Optimized for HTTP API calls — fast timeout, moderate retries, standard circuit breaker.
 
 ```python
+import requests
 from pyresilience import resilient
 from pyresilience.presets import http_policy
 
@@ -20,7 +26,7 @@ def call_api(url: str) -> dict:
 | Parameter | Default | Why |
 |-----------|---------|-----|
 | Timeout | 10s | APIs should respond quickly |
-| Max retries | 3 | Enough to handle transient failures |
+| Max attempts | 3 (2 retries) | Enough to handle transient failures |
 | Retry delay | 0.5s | Start fast, backoff exponentially |
 | Backoff factor | 2.0 | Standard exponential backoff |
 | Max delay | 30s | Don't wait too long between retries |
@@ -31,9 +37,12 @@ def call_api(url: str) -> dict:
 **Customizable:**
 
 ```python
+from pyresilience import resilient, CacheConfig, RateLimiterConfig
+from pyresilience.presets import http_policy
+
 @resilient(**http_policy(
     timeout_seconds=5.0,
-    max_retries=5,
+    max_attempts=5,
     circuit_failure_threshold=10,
     rate_limit=RateLimiterConfig(max_calls=100, period=60.0),
     cache=CacheConfig(max_size=256, ttl=300.0),
@@ -46,6 +55,7 @@ def call_api(): ...
 Optimized for database calls — longer timeout, fewer retries, connection pool protection.
 
 ```python
+from pyresilience import resilient
 from pyresilience.presets import db_policy
 
 @resilient(**db_policy())
@@ -56,19 +66,23 @@ def query_db(sql: str) -> list:
 | Parameter | Default | Why |
 |-----------|---------|-----|
 | Timeout | 30s | Queries can be slow |
-| Max retries | 2 | Fewer retries to avoid connection pile-up |
+| Max attempts | 2 (1 retry) | Fewer retries to avoid connection pile-up |
 | Retry delay | 1.0s | Longer initial delay |
 | Backoff factor | 1.5 | Less aggressive than HTTP |
 | Max delay | 10s | Don't wait too long |
 | Circuit failure threshold | 3 | Trip faster — DB issues are serious |
 | Circuit recovery | 60s | Give the DB more time to recover |
-| Bulkhead | 10 concurrent | Protect connection pool |
+| Bulkhead | 10 concurrent, waits up to 5s for a slot | Protect connection pool |
+
+!!! note
+    The timeout runs a sync function in a worker thread. Use a connection that may be used from another thread, for example one from a thread-safe pool. A `sqlite3` connection refuses this by default.
 
 ### `queue_policy()`
 
 Optimized for message queue producers/consumers — more retries, higher failure tolerance.
 
 ```python
+from pyresilience import resilient
 from pyresilience.presets import queue_policy
 
 @resilient(**queue_policy())
@@ -79,7 +93,7 @@ async def publish_message(msg: dict) -> None:
 | Parameter | Default | Why |
 |-----------|---------|-----|
 | Timeout | 15s | Moderate timeout |
-| Max retries | 5 | Messages should eventually be delivered |
+| Max attempts | 5 (4 retries) | Messages should eventually be delivered |
 | Retry delay | 2.0s | Longer delay for queue recovery |
 | Backoff factor | 2.0 | Standard exponential |
 | Max delay | 60s | Allow long waits for queue recovery |
@@ -91,6 +105,7 @@ async def publish_message(msg: dict) -> None:
 Fail-fast policy for latency-sensitive paths where slow is worse than failing.
 
 ```python
+from pyresilience import resilient
 from pyresilience.presets import strict_policy
 
 @resilient(**strict_policy())
@@ -111,7 +126,7 @@ def cache_lookup(key: str) -> dict:
 
 ### `llm_policy()`
 
-Optimized for LLM and rate-limited HTTP APIs (OpenAI, Anthropic, Stripe, GitHub, ...) — retries
+Optimized for LLM APIs such as OpenAI and Anthropic, and other HTTP APIs that answer 429 — retries
 on 429/5xx responses, honors the server's `Retry-After` header, and throttles client-side so you
 hit the rate limit less often in the first place.
 
@@ -126,7 +141,8 @@ def ask_model(prompt: str):
 | Parameter | Default | Why |
 |-----------|---------|-----|
 | Timeout | 60s | LLM responses can be slow |
-| Max attempts | 4 | Rate limits usually clear within a few retries |
+| Max attempts | 4 (3 retries) | Room to wait out a short rate-limit window |
+| Retry on exceptions | any `Exception` | Exclude terminal errors with `ignore_on`, or narrow with `retry_on` |
 | Retry delay | 1.0s | Base for exponential backoff when no `Retry-After` is present |
 | Retry on status | 429, 500, 502, 503, 504 | Retries these response codes via `retry_on_status()` |
 | `Retry-After` handling | On, capped at 60s | `retry_after_delay()` parses the header; falls back to backoff |
@@ -140,6 +156,9 @@ def ask_model(prompt: str):
 **Customizable:**
 
 ```python
+from pyresilience import resilient, llm_policy
+
+# AuthError and QuotaExceededError stand for your client's exception types
 @resilient(**llm_policy(
     max_calls=500, period=60.0,                  # paid-tier rate limits
     retry_on_status_codes=(429,),                # only retry rate limits
@@ -149,9 +168,11 @@ def ask_model(prompt: str):
 def ask_model(prompt: str): ...
 ```
 
-**Token limits and server feedback:**
+**Token limits and server feedback** (pyresilience 0.5.0 or later):
 
 ```python
+from pyresilience import resilient, llm_policy
+
 @resilient(**llm_policy(
     tokens_per_minute=90_000,
     token_cost=lambda prompt: len(prompt) // 4 + 256,          # reserved before the call
@@ -174,7 +195,7 @@ errors fail fast and don't trip the circuit. See [HTTP & LLM Helpers](http.md) f
 Create your own presets following the same pattern:
 
 ```python
-from pyresilience._types import RetryConfig, TimeoutConfig, CircuitBreakerConfig, RateLimiterConfig
+from pyresilience import RetryConfig, TimeoutConfig, CircuitBreakerConfig, RateLimiterConfig
 
 def my_api_policy(**overrides):
     defaults = {
@@ -186,3 +207,8 @@ def my_api_policy(**overrides):
     defaults.update(overrides)
     return defaults
 ```
+
+## Related pages
+
+- [Rate limit LLM API calls with `llm_policy()`](../guides/llm-rate-limits.md#what-does-llm_policy-set-up)
+- [Who should retry 429s: pyresilience or the OpenAI and Anthropic SDKs](../guides/retry-http-429.md#who-should-retry-429-pyresilience-or-the-openai-and-anthropic-sdks)

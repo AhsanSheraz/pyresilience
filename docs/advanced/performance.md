@@ -1,10 +1,15 @@
-# Performance
+---
+title: "Python Retry and Circuit Breaker Overhead Benchmarks"
+description: "Per-call overhead of pyresilience retry, circuit breaker, rate limiter and cache decorators, with benchmarks against tenacity, backoff, stamina and pybreaker."
+---
 
-pyresilience is designed to add minimal overhead to your function calls. Benchmarked on macOS (Apple Silicon) across Python 3.10 — 3.14; the 0.5.0 feature table below was measured on Windows with Python 3.14 and 3.15.
+# Performance and Benchmarks
+
+These benchmarks measure the per-call overhead that the pyresilience retry, circuit breaker, rate limiter, bulkhead and cache decorators add, and compare it with tenacity, backoff, stamina and pybreaker. Benchmarked on macOS (Apple Silicon) across Python 3.10 — 3.14; the 0.5.0 feature table below was measured on Windows with Python 3.14 and 3.15.
 
 ## Overhead
 
-Measured with 100k calls per benchmark. These are real numbers, not estimates.
+Each figure is the mean of 100k calls of a no-op function.
 
 | Pattern | Mean Latency |
 |---------|----------:|
@@ -17,7 +22,7 @@ Measured with 100k calls per benchmark. These are real numbers, not estimates.
 | Cache (hit) | 0.68μs |
 | **All 7 patterns combined (cache hit)** | **0.67μs** |
 
-For any real-world I/O operation (HTTP calls at ~50ms, DB queries at ~5ms), pyresilience's overhead is <0.02%.
+Next to I/O these costs are small: 1.03μs is about 0.02% of a 5 ms database query and about 0.002% of a 50 ms HTTP call. A sync timeout costs more, about 20μs per call, because the call runs in a worker thread (see the timeout rows below).
 
 ## vs Competitors
 
@@ -30,6 +35,8 @@ For any real-world I/O operation (HTTP calls at ~50ms, DB queries at ~5ms), pyre
 | backoff | 1.29μs | 2.0x slower |
 | stamina | 5.33μs | 8.3x slower |
 | tenacity | 6.64μs | 10.4x slower |
+
+pyresilience, tenacity, backoff and stamina are measured with a retry decorator (`benchmarks/full_benchmark.py`), pybreaker with its circuit breaker. pyresilience's own circuit breaker took 1.03μs in the table above, so in these runs pybreaker's circuit breaker has the lower overhead.
 
 ### Throughput (10k calls, 10 threads, ops/sec)
 
@@ -81,7 +88,7 @@ What the numbers say:
 
 - **Weighted and multi-limit rate limiting** costs about 0.6 to 1.1μs more than the plain limiter. The plain limiter is still used whenever the configuration needs nothing more.
 - **Reconciliation and server feedback** wrap the call to observe its result, which adds about 2μs.
-- **Shared rate limits** add one backend round trip per call. The figure above is for the in-memory backend; with Redis expect the network round trip (typically 0.2 to 1 ms).
+- **Shared rate limits** add one backend round trip per call. The figure above is for the in-memory backend; with Redis, add the network round trip to the Redis server.
 - **Shared circuit breaker and retry budget** cost nothing on the call path beyond two counters; the exchange with the backend runs in a background thread.
 - **The overall deadline** adds no measurable cost to a call with a timeout. Sync timeouts are dominated by the hop through a worker thread; async timeouts are not.
 - **The stream idle timeout** costs about 2 to 2.5μs per item for async streams (`asyncio.wait_for` per item). A sync stream hands every item from its reader thread to the caller, which cost about 15μs per item on this machine.
@@ -94,7 +101,7 @@ median of 25 rounds for each side:
 
 | Configuration | 0.4.1 | 0.5.0 | Change |
 |---------------|------:|------:|-------:|
-| `@resilient` (default retry) | 1.01μs | 1.00μs | -0.6% |
+| Bare `@resilient` (no pattern) | 1.01μs | 1.00μs | -0.6% |
 | Retry only | 1.26μs | 1.26μs | -0.4% |
 | Retry + `ignore_on` | 1.26μs | 1.27μs | +0.8% |
 | Retry + `delay_func` | 1.28μs | 1.26μs | -1.6% |
@@ -103,7 +110,7 @@ median of 25 rounds for each side:
 | All patterns (no cache) | 23.74μs | 23.81μs | +0.3% |
 | Cache (hit) | 2.37μs | 2.36μs | -0.1% |
 
-Every configuration is within 3% of 0.4.1, which is run-to-run noise. The table shows medians
+Bare `@resilient` enables no pattern, so its row measures the decorator's own call path; the benchmark scripts label it "default retry", but it does not retry. Every configuration is within 3% of 0.4.1, which is run-to-run noise. The table shows medians
 because the fastest round is not stable for the sync timeout rows, where every call hops
 through a worker thread. Features that are not configured cost nothing measurable.
 
@@ -114,7 +121,7 @@ median of 25 rounds for each side:
 
 | Configuration | 0.5.0 | 0.5.1 | Change |
 |---------------|------:|------:|-------:|
-| `@resilient` (default retry) | 0.95μs | 0.76μs | -19.8% |
+| Bare `@resilient` (no pattern) | 0.95μs | 0.76μs | -19.8% |
 | Retry only | 1.21μs | 1.04μs | -13.9% |
 | Retry + `ignore_on` | 1.21μs | 1.05μs | -13.3% |
 | Retry + `delay_func` | 1.23μs | 1.05μs | -15.0% |
@@ -143,10 +150,10 @@ they are bound by the hop through a worker thread.
 
 ### uvloop
 
-[uvloop](https://github.com/MagicStack/uvloop) is a C-based event loop that's 2-4x faster than the default `asyncio` loop.
+[uvloop](https://github.com/MagicStack/uvloop) is an asyncio event loop built on libuv. Its project states that it makes asyncio 2-4x faster.
 
 ```bash
-pip install pyresilience[fast]
+pip install "pyresilience[fast]"
 ```
 
 ```python
@@ -160,14 +167,12 @@ install_uvloop()  # Sets uvloop as the default event loop policy; returns True o
 
     `install_uvloop()` uses the asyncio event loop policy API, which is deprecated since Python 3.14 and scheduled for removal in 3.16. The deprecation warning of that API does not reach your code. On a Python without the API, `install_uvloop()` returns `False` and logs a warning on the `pyresilience` logger. Run the program on a uvloop loop directly there, for example `uvloop.run(main())`. If installing fails for another reason, it also returns `False` and logs a warning.
 
-    Listener exceptions are logged as warnings (via `logging.warning()`) to prevent broken observability from being silently swallowed, while still protecting the application from listener failures.
-
 ### orjson
 
-[orjson](https://github.com/ijl/orjson) is a Rust-based JSON library that's ~10x faster than stdlib `json`. It's automatically used by `JsonEventLogger` when available.
+[orjson](https://github.com/ijl/orjson) is a JSON library written in Rust. Its project describes `orjson.dumps()` as about 10x as fast as the standard `json` module. `JsonEventLogger` uses it when it is installed.
 
 ```bash
-pip install pyresilience[fast]
+pip install "pyresilience[fast]"
 ```
 
 No code changes needed — `JsonEventLogger` auto-detects orjson.
@@ -193,18 +198,18 @@ When a sync function exceeds its timeout, pyresilience uses `ctypes.pythonapi.Py
 
 ## Thread Safety
 
-All pyresilience components are thread-safe:
+The sync components can be shared between threads:
 
-- **CircuitBreaker**: Uses `threading.Lock` for all state transitions — safe for free-threaded Python 3.13+
+- **CircuitBreaker**: Uses `threading.Lock` for all state transitions
 - **Bulkhead**: Atomic counter with `threading.Lock` (non-waiting), `threading.Semaphore` (waiting)
 - **RateLimiter**: Uses `threading.Lock` (also the weighted limiter, whose single lock is shared by sync and async callers)
 - **Fallback cooldown**: Uses `threading.Lock`
 - **Shared state**: `InMemoryBackend` uses `threading.Lock`; backend increments must be atomic
 - **ResultCache**: Uses `threading.Lock`
 - **Registry**: Uses `threading.Lock`
-- **MetricsCollector**: Uses `threading.Lock` + `contextvars` for async-safe latency tracking. Latencies bounded to 10,000 entries.
+- **MetricsCollector**: Uses `threading.Lock` + `contextvars` for async-safe latency tracking. The last 10,000 latencies are kept per function.
 
-You can safely share these across threads without external synchronization.
+You can share these across threads without external synchronization. The async rate limiter and bulkhead use asyncio primitives and are meant for the event loop they run on.
 
 ## Async Performance
 
@@ -219,16 +224,20 @@ For async code, pyresilience uses native asyncio primitives:
 
 ### 1. Use presets for common patterns
 
-Presets are tuned for typical use cases and avoid over-configuration:
+Presets give a starting configuration for common kinds of calls; see [Presets](presets.md) for their values:
 
 ```python
-@resilient(**http_policy())  # Tuned defaults
+from pyresilience import resilient, http_policy
+
+@resilient(**http_policy())
 def call_api(): ...
 ```
 
 ### 2. Cache aggressively for read-heavy workloads
 
 ```python
+from pyresilience import resilient, CacheConfig
+
 @resilient(cache=CacheConfig(max_size=1000, ttl=60.0))
 def get_config(key: str) -> str: ...
 ```
@@ -236,7 +245,11 @@ def get_config(key: str) -> str: ...
 ### 3. Use bulkheads to protect connection pools
 
 ```python
-@resilient(bulkhead=BulkheadConfig(max_concurrent=pool_size))
+from pyresilience import resilient, BulkheadConfig
+
+POOL_SIZE = 10  # the size of your connection pool
+
+@resilient(bulkhead=BulkheadConfig(max_concurrent=POOL_SIZE))
 def db_query(sql: str): ...
 ```
 
@@ -245,11 +258,15 @@ def db_query(sql: str): ...
 Listeners run synchronously in the calling thread. Avoid heavy I/O in listeners:
 
 ```python
+import requests
+
+events = []
+
 # Good: append to list, increment counter
 def fast_listener(event):
-    metrics.append(event)
+    events.append(event)
 
 # Bad: HTTP call in listener
 def slow_listener(event):
-    requests.post("https://monitoring.example.com", json=event)  # Don't do this
+    requests.post("https://monitoring.example.com", json={"event": event.event_type.value})  # Don't do this
 ```

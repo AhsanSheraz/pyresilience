@@ -1,6 +1,11 @@
-# Shared State
+---
+title: "Distributed Circuit Breaker and Rate Limit with Redis"
+description: "Share one circuit breaker, rate limit and retry budget across Python processes and replicas through Redis, so the whole fleet acts as one. pyresilience 0.5.0+."
+---
 
-By default every process keeps its own circuit breaker, rate limits and retry budget. That is correct for one process and wrong for a fleet: with five replicas, a limit of 100 calls per minute becomes 500, and a circuit breaker with `failure_threshold=5` lets 25 failures through before any replica opens.
+# Shared State Across Processes (Redis)
+
+pyresilience 0.5.0 and later can share a circuit breaker, rate limits and a retry budget across processes through Redis: a distributed circuit breaker and rate limiter for Python. By default every process keeps its own circuit breaker, rate limits and retry budget. That is correct for one process and wrong for a fleet: with five replicas, a limit of 100 calls per minute becomes 500, and a circuit breaker with `failure_threshold=5` can take 25 failures, five on each replica, before all of them are open.
 
 `SharedStateConfig` stores that state in a **backend** so that all processes act as one.
 
@@ -81,7 +86,9 @@ Each pass publishes the retries a process spent and debits the retries the other
 ## Configuration
 
 ```python
-from pyresilience import SharedStateConfig
+from pyresilience import InMemoryBackend, SharedStateConfig
+
+backend = InMemoryBackend()   # or RedisBackend(client), see Backends below
 
 SharedStateConfig(
     backend=backend,      # where the state lives
@@ -125,6 +132,15 @@ That one call still waits for the client to give up, and so does every call that
 Put `shared_state` in the registered config. The registry name becomes the key:
 
 ```python
+import redis
+from pyresilience import (
+    CircuitBreakerConfig, RateLimiterConfig, ResilienceConfig, ResilienceRegistry,
+    SharedStateConfig,
+)
+from pyresilience.contrib.redis import RedisBackend
+
+client = redis.Redis(host="localhost", port=6379, socket_connect_timeout=0.5, socket_timeout=0.5)
+
 registry = ResilienceRegistry()
 registry.register("payment-api", ResilienceConfig(
     circuit_breaker=CircuitBreakerConfig(failure_threshold=5),
@@ -157,6 +173,7 @@ shared.sync_now()   # run one pass deterministically
 ### RedisBackend
 
 ```python
+import redis
 from pyresilience.contrib.redis import RedisBackend
 
 backend = RedisBackend(redis.Redis.from_url("redis://localhost:6379/0"), prefix="myapp:")
@@ -187,3 +204,8 @@ class MyBackend:
 - **Background thread.** One daemon thread per `SharedStateConfig` runs the passes. It stops when nothing uses the config any more.
 - **Forked workers.** Threads do not survive `fork()`. A forked child (gunicorn with `--preload`, Celery's prefork pool, `multiprocessing` with the fork start method) starts its own background thread automatically, so functions decorated before the fork keep syncing. uWSGI forks its workers without running Python's fork hooks, so there the thread is not restarted and the workers do not sync: start uWSGI with `py-call-osafterfork = true` or `lazy-apps = true`. Also set `enable-threads = true`, as uWSGI's documentation requires for threads the application starts.
 - **Latency.** Only rate limiting adds a backend round trip to the call. Circuit breaker and retry budget cost nothing on the call path.
+
+## Related pages
+
+- [How this compares to pybreaker's `CircuitRedisStorage`](../migration/from-pybreaker.md#how-do-i-share-circuit-breaker-state-in-redis)
+- [Share OpenAI token limits across workers](../guides/llm-rate-limits.md#how-do-i-share-one-rate-limit-across-workers)
