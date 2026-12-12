@@ -9,7 +9,7 @@ The `backoff` package still installs and runs, but its GitHub repository (litl/b
 
 ## Is backoff still maintained?
 
-No. The [litl/backoff](https://github.com/litl/backoff) repository is archived (read-only), its last push was in May 2024, and the latest release on PyPI, 2.2.1, is from October 2022. PyPI still records about 143 million downloads a month (December 2026), so a lot of code depends on a package that is, in practice, unmaintained.
+No. The [litl/backoff](https://github.com/litl/backoff) repository is archived (read-only since August 2025), its last commit was in January 2023, and the latest release on PyPI, 2.2.1, is from October 2022. PyPI still records about 143 million downloads a month (December 2026), so a lot of code depends on a package that is, in practice, unmaintained.
 
 What that means today:
 

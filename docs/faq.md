@@ -346,7 +346,7 @@ To test your own logic without retries, call the undecorated function as `fetch.
 
 ## The backoff library is archived. What should I use instead?
 
-The `litl/backoff` repository on GitHub is archived (read-only; its last push was in May 2024), yet backoff still has about 143 million downloads a month on PyPI. Existing code keeps working, but on Python 3.14 decorating a function with backoff 2.2.1 emits a `DeprecationWarning` for `asyncio.iscoroutinefunction`, which is slated for removal in Python 3.16, and an archived repository takes no fixes. If retries are all you need, tenacity (no runtime dependencies, sync and async; version 9.2.1 needs Python 3.10+) or stamina, an opinionated wrapper around tenacity (26.2.0 needs Python 3.11+), will do; pyresilience also runs on Python 3.9 and fits when you want a circuit breaker, timeouts or rate limits on the same call.
+The `litl/backoff` repository on GitHub is archived (read-only since August 2025; its last commit was in January 2023), yet backoff still has about 143 million downloads a month on PyPI. Existing code keeps working, but on Python 3.14 decorating a function with backoff 2.2.1 emits a `DeprecationWarning` for `asyncio.iscoroutinefunction`, which is slated for removal in Python 3.16, and an archived repository takes no fixes. If retries are all you need, tenacity (no runtime dependencies, sync and async; version 9.2.1 needs Python 3.10+) or stamina, an opinionated wrapper around tenacity (26.2.0 needs Python 3.11+), will do; pyresilience also runs on Python 3.9 and fits when you want a circuit breaker, timeouts or rate limits on the same call.
 
 ```python
 import requests
