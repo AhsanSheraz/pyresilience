@@ -411,11 +411,11 @@ The existing hot paths are unchanged: `benchmarks/bench_compare.py` (working tre
 | Minimum Python | 3.9 | 3.10 | 3.9 | 3.7 | 3.11 |
 | Status | Active | Active | Active | Archived | Active |
 
-*Checked in December 2026 against the installed source and PyPI metadata of tenacity 9.2.1, pybreaker 1.4.1, backoff 2.2.1 (GitHub repository archived, last push May 2024) and stamina 26.2.0. "You parse the header": the library accepts a wait computed from the error (`wait_exception`, `backoff.runtime`, a stamina `on` hook or `TryAgain(after=...)`), but reading `Retry-After` is your code. "Deadline between attempts": the time limit is checked only between attempts, so a running attempt is never interrupted. pybreaker's async support needs Tornado; a plain `async def` is not tracked. Prometheus support needs `prometheus-client` installed. Details and sources: [Python resilience libraries compared](https://pyresilience.readthedocs.io/en/latest/getting-started/comparison/).*
+*Checked in December 2026 against the installed source and PyPI metadata of tenacity 9.2.1, pybreaker 1.4.1, backoff 2.2.1 (GitHub repository archived in August 2025, last commit January 2023) and stamina 26.2.0. "You parse the header": the library accepts a wait computed from the error (`wait_exception`, `backoff.runtime`, a stamina `on` hook or `TryAgain(after=...)`), but reading `Retry-After` is your code. "Deadline between attempts": the time limit is checked only between attempts, so a running attempt is never interrupted. pybreaker's async support needs Tornado; a plain `async def` is not tracked. Prometheus support needs `prometheus-client` installed. Details and sources: [Python resilience libraries compared](https://pyresilience.readthedocs.io/en/latest/getting-started/comparison/).*
 
 ## Migrating from tenacity, backoff or pybreaker
 
-`backoff` is archived on GitHub and has had no commits since May 2024. These guides map each library's options to pyresilience, with before/after code:
+`backoff` was archived on GitHub in August 2025; its last commit was in January 2023. These guides map each library's options to pyresilience, with before/after code:
 
 - [Migrating from backoff](https://pyresilience.readthedocs.io/en/latest/migration/from-backoff/)
 - [Migrating from tenacity](https://pyresilience.readthedocs.io/en/latest/migration/from-tenacity/)
